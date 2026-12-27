@@ -28,9 +28,3 @@ Build static bundle (`dist/`):
 ```bash
 npm run build
 ```
-
-## Deploy to GitHub Pages
-
-The repository includes `.github/workflows/deploy-pages.yml` and uses relative asset paths (`base: './'`) with bundled ONNX Runtime Web assets, so it works cleanly under both `/card-scale/` and root `/`.
-
-In the repository's **Settings → Pages**, set **Source** to **GitHub Actions** to deploy automatically on pushes to `main`.
