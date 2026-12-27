@@ -3,6 +3,7 @@ import { NUM_ANCHORS, NUM_OUTPUT0_CHANNELS } from './postprocess';
 import { MODEL_INPUT_SIZE } from './preprocess';
 
 export type InferenceBackend = 'webgpu' | 'wasm';
+export type DetectionStage = 'loading' | 'detecting';
 
 export interface LiteRtInferenceOutput {
   output0: Float32Array;
@@ -18,6 +19,8 @@ let modelBytesPromise: Promise<Uint8Array> | null = null;
 const compiledPromises: Partial<
   Record<'auto' | InferenceBackend, Promise<{ model: litert.CompiledModel; backend: InferenceBackend }>>
 > = {};
+const compiledReadyKeys = new Set<'auto' | InferenceBackend>();
+let executionTail: Promise<unknown> = Promise.resolve();
 
 function ensureLiteRtLoaded(litertBaseUrl: string): Promise<void> {
   if (!runtimePromise) {
@@ -112,6 +115,11 @@ async function compileModel(
   return { model, backend: accelerator };
 }
 
+function isCompiledModelReady(preferredBackend?: InferenceBackend): boolean {
+  const key = preferredBackend ?? 'auto';
+  return compiledReadyKeys.has(key);
+}
+
 function getCompiledModel(
   modelUrl: string,
   litertBaseUrl: string,
@@ -120,25 +128,32 @@ function getCompiledModel(
   const key = preferredBackend ?? 'auto';
   if (!compiledPromises[key]) {
     compiledPromises[key] = (async () => {
-      await ensureLiteRtLoaded(litertBaseUrl);
-      const bytes = await loadModelBytes(modelUrl);
+      const [, bytes] = await Promise.all([
+        ensureLiteRtLoaded(litertBaseUrl),
+        loadModelBytes(modelUrl),
+      ]);
 
+      let compiled: { model: litert.CompiledModel; backend: InferenceBackend };
       if (preferredBackend === 'wasm') {
-        return compileModel(bytes, 'wasm');
-      }
-
-      const canWebGpu = await hasUsableWebGpu();
-      if (canWebGpu) {
-        try {
-          return await compileModel(bytes, 'webgpu');
-        } catch {
-          return compileModel(bytes, 'wasm');
+        compiled = await compileModel(bytes, 'wasm');
+      } else {
+        const canWebGpu = await hasUsableWebGpu();
+        if (canWebGpu) {
+          try {
+            compiled = await compileModel(bytes, 'webgpu');
+          } catch {
+            compiled = await compileModel(bytes, 'wasm');
+          }
+        } else {
+          compiled = await compileModel(bytes, 'wasm');
         }
       }
 
-      return compileModel(bytes, 'wasm');
+      compiledReadyKeys.add(key);
+      return compiled;
     })().catch((err) => {
       delete compiledPromises[key];
+      compiledReadyKeys.delete(key);
       throw err;
     });
   }
@@ -194,26 +209,58 @@ async function executeCompiled(
   }
 }
 
+export async function warmupLiteRt(
+  modelUrl: string,
+  litertBaseUrl: string,
+  preferredBackend?: InferenceBackend,
+): Promise<InferenceBackend> {
+  const current = await getCompiledModel(modelUrl, litertBaseUrl, preferredBackend);
+  return current.backend;
+}
+
+function enqueueExecution<T>(task: () => Promise<T>): Promise<T> {
+  const run = executionTail.then(task, task);
+  executionTail = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run;
+}
+
 export async function runLiteRtInference(
   tensorData: Float32Array,
   modelUrl: string,
   litertBaseUrl: string,
   preferredBackend?: InferenceBackend,
+  onStage?: (stage: DetectionStage) => void,
 ): Promise<LiteRtInferenceOutput> {
-  const current = await getCompiledModel(modelUrl, litertBaseUrl, preferredBackend);
-
-  try {
-    const { output0, output1 } = await executeCompiled(current.model, current.backend, tensorData);
-    return { output0, output1, backend: current.backend };
-  } catch (err) {
-    if (current.backend === 'webgpu') {
-      const bytes = await loadModelBytes(modelUrl);
-      const wasmEntry = await compileModel(bytes, 'wasm');
-      compiledPromises[preferredBackend ?? 'auto'] = Promise.resolve(wasmEntry);
-      compiledPromises.wasm = Promise.resolve(wasmEntry);
-      const { output0, output1 } = await executeCompiled(wasmEntry.model, 'wasm', tensorData);
-      return { output0, output1, backend: 'wasm' };
-    }
-    throw err;
+  if (!isCompiledModelReady(preferredBackend)) {
+    onStage?.('loading');
   }
+  const current = await getCompiledModel(modelUrl, litertBaseUrl, preferredBackend);
+  onStage?.('detecting');
+
+  return enqueueExecution(async () => {
+    try {
+      const { output0, output1 } = await executeCompiled(
+        current.model,
+        current.backend,
+        tensorData,
+      );
+      return { output0, output1, backend: current.backend };
+    } catch (err) {
+      if (current.backend === 'webgpu') {
+        const bytes = await loadModelBytes(modelUrl);
+        const wasmEntry = await compileModel(bytes, 'wasm');
+        const key = preferredBackend ?? 'auto';
+        compiledPromises[key] = Promise.resolve(wasmEntry);
+        compiledPromises.wasm = Promise.resolve(wasmEntry);
+        compiledReadyKeys.add(key);
+        compiledReadyKeys.add('wasm');
+        const { output0, output1 } = await executeCompiled(wasmEntry.model, 'wasm', tensorData);
+        return { output0, output1, backend: 'wasm' };
+      }
+      throw err;
+    }
+  });
 }

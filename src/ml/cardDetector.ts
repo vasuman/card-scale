@@ -11,11 +11,15 @@ import type {
   InferenceWorkerRequest,
   InferenceWorkerResponse,
 } from './inference.worker';
-import type { InferenceBackend, LiteRtInferenceOutput } from './litertRunner';
+import type {
+  DetectionStage,
+  InferenceBackend,
+  LiteRtInferenceOutput,
+} from './litertRunner';
 import { decodeCandidateMaskQuad, decodeDetections, type DetectionCandidate } from './postprocess';
 import { preprocessCanvas } from './preprocess';
 
-export type { InferenceBackend };
+export type { DetectionStage, InferenceBackend };
 
 export interface CardDetectionResult {
   found: boolean;
@@ -30,6 +34,7 @@ export interface CardDetectionResult {
 
 export interface DetectCardOptions {
   preferredBackend?: InferenceBackend;
+  onStage?: (stage: DetectionStage) => void;
 }
 
 const MODEL_REL_PATH = 'models/yoloe_26n_seg_card_640_fp16.tflite';
@@ -44,16 +49,30 @@ function resolveRelativeAsset(relPath: string): string {
   return new URL(relPath, base).href;
 }
 
-interface PendingJob {
-  resolve: (value: LiteRtInferenceOutput) => void;
-  reject: (reason: Error) => void;
-}
+type PendingJob =
+  | {
+      kind: 'warmup';
+      resolve: (backend: InferenceBackend) => void;
+      reject: (reason: Error) => void;
+    }
+  | {
+      kind: 'infer';
+      resolve: (value: LiteRtInferenceOutput) => void;
+      reject: (reason: Error) => void;
+      onStage?: (stage: DetectionStage) => void;
+    };
 
 let workerInstance: Worker | null = null;
 let workerVerified = false;
 let workerDisabled = false;
+let detectorReady = false;
+let warmupPromise: Promise<void> | null = null;
 let nextRequestId = 1;
 const pendingJobs = new Map<number, PendingJob>();
+
+export function isCardDetectorReady(): boolean {
+  return detectorReady;
+}
 
 function getInferenceWorker(): Worker | null {
   if (workerDisabled || typeof Worker === 'undefined') return null;
@@ -67,18 +86,42 @@ function getInferenceWorker(): Worker | null {
         const msg = ev.data;
         const pending = pendingJobs.get(msg.id);
         if (!pending) return;
+
+        if (msg.type === 'stage') {
+          if (msg.stage === 'detecting') {
+            detectorReady = true;
+          }
+          if (pending.kind === 'infer') {
+            pending.onStage?.(msg.stage);
+          }
+          return;
+        }
+
         pendingJobs.delete(msg.id);
 
-        if (msg.ok) {
+        if (msg.type === 'warmup') {
           workerVerified = true;
-          pending.resolve({
-            output0: msg.output0,
-            output1: msg.output1,
-            backend: msg.backend,
-          });
-        } else {
-          pending.reject(new Error(msg.error));
+          detectorReady = true;
+          if (pending.kind === 'warmup') {
+            pending.resolve(msg.backend);
+          }
+          return;
         }
+
+        if (msg.type === 'infer') {
+          workerVerified = true;
+          detectorReady = true;
+          if (pending.kind === 'infer') {
+            pending.resolve({
+              output0: msg.output0,
+              output1: msg.output1,
+              backend: msg.backend,
+            });
+          }
+          return;
+        }
+
+        pending.reject(new Error(msg.error));
       };
 
       worker.onerror = (ev) => {
@@ -106,9 +149,40 @@ function getInferenceWorker(): Worker | null {
   return workerInstance;
 }
 
+export function warmupCardDetector(preferredBackend?: InferenceBackend): Promise<void> {
+  if (detectorReady) return Promise.resolve();
+  if (warmupPromise) return warmupPromise;
+
+  const worker = getInferenceWorker();
+  if (!worker) return Promise.resolve();
+
+  const modelUrl = resolveRelativeAsset(MODEL_REL_PATH);
+  const litertBaseUrl = resolveRelativeAsset(LITERT_REL_DIR);
+  const id = nextRequestId++;
+  const req: InferenceWorkerRequest = {
+    type: 'warmup',
+    id,
+    modelUrl,
+    litertBaseUrl,
+    preferredBackend,
+  };
+
+  warmupPromise = new Promise<InferenceBackend>((resolve, reject) => {
+    pendingJobs.set(id, { kind: 'warmup', resolve, reject });
+    worker.postMessage(req);
+  })
+    .then(() => undefined)
+    .catch(() => {
+      warmupPromise = null;
+    });
+
+  return warmupPromise;
+}
+
 async function runInference(
   tensorData: Float32Array,
   preferredBackend?: InferenceBackend,
+  onStage?: (stage: DetectionStage) => void,
 ): Promise<LiteRtInferenceOutput> {
   const modelUrl = resolveRelativeAsset(MODEL_REL_PATH);
   const litertBaseUrl = resolveRelativeAsset(LITERT_REL_DIR);
@@ -119,6 +193,7 @@ async function runInference(
     const payloadData = workerVerified ? tensorData : new Float32Array(tensorData);
     const id = nextRequestId++;
     const req: InferenceWorkerRequest = {
+      type: 'infer',
       id,
       tensorData: payloadData,
       modelUrl,
@@ -128,7 +203,7 @@ async function runInference(
 
     try {
       return await new Promise<LiteRtInferenceOutput>((resolve, reject) => {
-        pendingJobs.set(id, { resolve, reject });
+        pendingJobs.set(id, { kind: 'infer', resolve, reject, onStage });
         worker.postMessage(req, [payloadData.buffer]);
       });
     } catch {
@@ -145,7 +220,15 @@ async function runInference(
   }
 
   const { runLiteRtInference } = await import('./litertRunner');
-  return runLiteRtInference(tensorData, modelUrl, litertBaseUrl, preferredBackend);
+  const result = await runLiteRtInference(
+    tensorData,
+    modelUrl,
+    litertBaseUrl,
+    preferredBackend,
+    onStage,
+  );
+  detectorReady = true;
+  return result;
 }
 
 export async function detectCardInCanvas(
@@ -161,8 +244,14 @@ export async function detectCardInCanvas(
       : (photoMeta?.rgba ?? imageBuffer);
   const effectiveExif = exif !== undefined ? exif : (photoMeta?.exif ?? null);
 
+  options?.onStage?.(detectorReady ? 'detecting' : 'loading');
+
   const { tensorData, meta } = preprocessCanvas(canvas);
-  const { output0, output1, backend } = await runInference(tensorData, options?.preferredBackend);
+  const { output0, output1, backend } = await runInference(
+    tensorData,
+    options?.preferredBackend,
+    options?.onStage,
+  );
   const candidates = decodeDetections(output0, meta, 0.2, 0.45, TOP_K_CANDIDATES);
 
   const evaluated: CandidateEvaluationInput<DetectionCandidate>[] = [];
