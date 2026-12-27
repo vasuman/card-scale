@@ -1,10 +1,12 @@
 import { useEffect, useRef } from 'react';
 import type { SnapKind } from '../geometry/edgeSnap';
 import type { Point } from '../geometry/types';
+import { getLoupeTargetCanvasPoint } from './loupeSnap';
 
 interface LoupeProps {
   sourceCanvas: HTMLCanvasElement;
   imagePoint: Point;
+  snappedPoint?: Point | null;
   clientPoint: Point;
   isTouch: boolean;
   label?: string | null;
@@ -18,6 +20,7 @@ const ZOOM_FACTOR = 3.5;
 export function Loupe({
   sourceCanvas,
   imagePoint,
+  snappedPoint,
   clientPoint,
   isTouch,
   label,
@@ -60,18 +63,25 @@ export function Loupe({
     );
 
     const c = LOUPE_SIZE * 0.5;
+    const isSnapped = snapKind !== 'none';
+    const target = isSnapped
+      ? getLoupeTargetCanvasPoint(imagePoint, snappedPoint, LOUPE_SIZE, ZOOM_FACTOR)
+      : { x: c, y: c };
+    const txPos = target.x;
+    const tyPos = target.y;
+    const offsetDist = Math.hypot(txPos - c, tyPos - c);
 
-    // Highlight snapped edge axis right across the loupe
+    // Highlight snapped edge axis passing through the snapped target point
     if (snapKind === 'edge' && snapTangent) {
       const len = Math.hypot(snapTangent.x, snapTangent.y);
       if (len > 1e-6) {
-        const tx = (snapTangent.x / len) * (LOUPE_SIZE * 0.42);
-        const ty = (snapTangent.y / len) * (LOUPE_SIZE * 0.42);
+        const tx = (snapTangent.x / len) * (LOUPE_SIZE * 0.55);
+        const ty = (snapTangent.y / len) * (LOUPE_SIZE * 0.55);
         ctx.save();
         ctx.lineCap = 'round';
         ctx.beginPath();
-        ctx.moveTo(c - tx, c - ty);
-        ctx.lineTo(c + tx, c + ty);
+        ctx.moveTo(txPos - tx, tyPos - ty);
+        ctx.lineTo(txPos + tx, tyPos + ty);
         ctx.strokeStyle = 'rgba(0, 0, 0, 0.72)';
         ctx.lineWidth = 4;
         ctx.stroke();
@@ -82,6 +92,35 @@ export function Loupe({
       }
     }
 
+    // Show a subtle tether and raw pointer marker when snapped away from center
+    if (isSnapped && offsetDist > 3) {
+      ctx.save();
+      ctx.setLineDash([3, 3]);
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(c, c);
+      ctx.lineTo(txPos, tyPos);
+      ctx.strokeStyle = 'rgba(0, 0, 0, 0.65)';
+      ctx.lineWidth = 2.4;
+      ctx.stroke();
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.75)';
+      ctx.lineWidth = 1.1;
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    if (isSnapped && offsetDist > 1.5) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(c, c, 2.5, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.78)';
+      ctx.fill();
+      ctx.lineWidth = 1.4;
+      ctx.strokeStyle = 'rgba(0, 0, 0, 0.75)';
+      ctx.stroke();
+      ctx.restore();
+    }
+
     const gap = snapKind === 'corner' ? 8 : 6;
     const arm = 18;
 
@@ -90,37 +129,51 @@ export function Loupe({
       ctx.lineWidth = width;
       ctx.lineCap = 'round';
       ctx.beginPath();
-      ctx.moveTo(c - arm, c);
-      ctx.lineTo(c - gap, c);
-      ctx.moveTo(c + gap, c);
-      ctx.lineTo(c + arm, c);
-      ctx.moveTo(c, c - arm);
-      ctx.lineTo(c, c - gap);
-      ctx.moveTo(c, c + gap);
-      ctx.lineTo(c, c + arm);
+      ctx.moveTo(txPos - arm, tyPos);
+      ctx.lineTo(txPos - gap, tyPos);
+      ctx.moveTo(txPos + gap, tyPos);
+      ctx.lineTo(txPos + arm, tyPos);
+      ctx.moveTo(txPos, tyPos - arm);
+      ctx.lineTo(txPos, tyPos - gap);
+      ctx.moveTo(txPos, tyPos + gap);
+      ctx.lineTo(txPos, tyPos + arm);
       ctx.stroke();
 
       if (snapKind === 'corner') {
         const d = 6.5;
         ctx.beginPath();
-        ctx.moveTo(c, c - d);
-        ctx.lineTo(c + d, c);
-        ctx.lineTo(c, c + d);
-        ctx.lineTo(c - d, c);
+        ctx.moveTo(txPos, tyPos - d);
+        ctx.lineTo(txPos + d, tyPos);
+        ctx.lineTo(txPos, tyPos + d);
+        ctx.lineTo(txPos - d, tyPos);
         ctx.closePath();
         ctx.stroke();
       } else {
         ctx.beginPath();
-        ctx.arc(c, c, 2.2, 0, Math.PI * 2);
+        ctx.arc(txPos, tyPos, 2.2, 0, Math.PI * 2);
         ctx.stroke();
       }
     };
+
+    if (isSnapped) {
+      const ringRadius = snapKind === 'corner' ? 11.5 : 9.5;
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(txPos, tyPos, ringRadius, 0, Math.PI * 2);
+      ctx.strokeStyle = 'rgba(0, 0, 0, 0.72)';
+      ctx.lineWidth = 3.2;
+      ctx.stroke();
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.92)';
+      ctx.lineWidth = 1.4;
+      ctx.stroke();
+      ctx.restore();
+    }
 
     drawCrosshair('rgba(0, 0, 0, 0.8)', 3);
     drawCrosshair('#ffffff', 1.4);
 
     ctx.restore();
-  }, [sourceCanvas, imagePoint, snapKind, snapTangent]);
+  }, [sourceCanvas, imagePoint, snappedPoint, snapKind, snapTangent]);
 
   const vw = typeof window !== 'undefined' ? window.innerWidth : 800;
   const vh = typeof window !== 'undefined' ? window.innerHeight : 600;
@@ -147,11 +200,16 @@ export function Loupe({
   top = Math.max(margin, Math.min(vh - LOUPE_SIZE - margin, top));
 
   const snapTag = snapKind === 'corner' ? 'Corner' : snapKind === 'edge' ? 'Edge' : null;
+  const isSnapped = snapKind !== 'none' && Boolean(snappedPoint);
 
   return (
     <div
       className={`loupe ${snapKind !== 'none' ? `loupe-${snapKind}` : ''}`}
       data-snap={snapKind}
+      data-image-x={imagePoint.x.toFixed(2)}
+      data-image-y={imagePoint.y.toFixed(2)}
+      data-snap-x={isSnapped && snappedPoint ? snappedPoint.x.toFixed(2) : undefined}
+      data-snap-y={isSnapped && snappedPoint ? snappedPoint.y.toFixed(2) : undefined}
       style={{
         width: LOUPE_SIZE,
         height: LOUPE_SIZE,

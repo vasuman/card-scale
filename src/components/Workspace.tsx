@@ -3,7 +3,6 @@ import {
   buildEdgeSnapIndex,
   findNearestAutoEdge,
   getObjectEdgeLines,
-  snapImagePoint,
   type DetectedEdgeLine,
   type SnapKind,
   type SnapResult,
@@ -32,15 +31,20 @@ import {
 } from './cardDetectionState';
 import type { LoadedPhoto } from './imageLoader';
 import { Loupe } from './Loupe';
+import {
+  readSnapPreference,
+  resolveLoupeSnap,
+  shouldShowSnapToggle,
+  writeSnapPreference,
+  type MeasureTool,
+  type WorkspaceMode,
+} from './loupeSnap';
 import { MeasurementDrawer } from './MeasurementDrawer';
 
 interface WorkspaceProps {
   photo: LoadedPhoto;
   onResetPhoto: () => void;
 }
-
-type Mode = 'card' | 'measure';
-type MeasureTool = 'points' | 'edges';
 
 interface ViewTransform {
   scale: number;
@@ -50,6 +54,7 @@ interface ViewTransform {
 
 interface LoupeState {
   imagePoint: Point;
+  snappedPoint?: Point | null;
   clientPoint: Point;
   isTouch: boolean;
   label?: string | null;
@@ -65,9 +70,28 @@ interface AimState {
 
 type DragAction =
   | { type: 'corner'; index: number }
-  | { type: 'endpoint'; id: string; end: 'a' | 'b' }
-  | { type: 'place-p1'; currentPoint: Point }
-  | { type: 'place-p2'; currentPoint: Point }
+  | {
+      type: 'endpoint';
+      id: string;
+      end: 'a' | 'b';
+      rawPoint: Point;
+      clientPoint: Point;
+      isTouch: boolean;
+    }
+  | {
+      type: 'place-p1';
+      rawPoint: Point;
+      currentPoint: Point;
+      clientPoint: Point;
+      isTouch: boolean;
+    }
+  | {
+      type: 'place-p2';
+      rawPoint: Point;
+      currentPoint: Point;
+      clientPoint: Point;
+      isTouch: boolean;
+    }
   | {
       type: 'auto-edge';
       line: DetectedEdgeLine | null;
@@ -83,7 +107,6 @@ type DragAction =
       startTy: number;
     };
 
-const SNAP_RADIUS_CSS_PX = 14;
 const AUTO_EDGE_RADIUS_CSS_PX = 28;
 
 function clampPoint(p: Point, width: number, height: number): Point {
@@ -157,9 +180,9 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
   const [detection, setDetection] = useState<CardDetectionState>(() =>
     createInitialDetectionState(isCardDetectorReady()),
   );
-  const [mode, setMode] = useState<Mode>('card');
+  const [mode, setMode] = useState<WorkspaceMode>('card');
   const [measureTool, setMeasureTool] = useState<MeasureTool>('points');
-  const [snapEnabled, setSnapEnabled] = useState(true);
+  const [snapEnabled, setSnapEnabled] = useState<boolean>(() => readSnapPreference());
   const [unit, setUnit] = useState<Unit>('cm');
   const [resnapFeedback, setResnapFeedback] = useState<string | null>(null);
   const resnapTimeoutRef = useRef<number | null>(null);
@@ -168,6 +191,8 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
   const detecting = isDetectingPhase(detection.phase);
 
   const [measurements, setMeasurements] = useState<Measurement[]>([]);
+  const measurementsRef = useRef<Measurement[]>(measurements);
+  measurementsRef.current = measurements;
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [draftStart, setDraftStart] = useState<Point | null>(null);
   const [aimState, setAimState] = useState<AimState | null>(null);
@@ -284,32 +309,11 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
     };
   }, [photo]);
 
-  // Keyboard shortcuts: Escape cancels draft, Delete/Backspace removes selected, Space pans.
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.code === 'Space') {
-        spacePressedRef.current = true;
-      } else if (e.key === 'Escape') {
-        setDraftStart(null);
-        setAimState(null);
-        setPreviewEdge(null);
-      } else if ((e.key === 'Backspace' || e.key === 'Delete') && mode === 'measure' && selectedId) {
-        setMeasurements((prev) => prev.filter((m) => m.id !== selectedId));
-        setSelectedId(null);
-      }
-    };
-    const onKeyUp = (e: KeyboardEvent) => {
-      if (e.code === 'Space') {
-        spacePressedRef.current = false;
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    window.addEventListener('keyup', onKeyUp);
-    return () => {
-      window.removeEventListener('keydown', onKeyDown);
-      window.removeEventListener('keyup', onKeyUp);
-    };
-  }, [mode, selectedId]);
+  const toggleSnap = useCallback(() => {
+    const next = !snapEnabled;
+    setSnapEnabled(next);
+    writeSnapPreference(next);
+  }, [snapEnabled]);
 
   const toScreen = useCallback(
     (p: Point): Point => ({
@@ -328,19 +332,123 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
   );
 
   const applySnap = useCallback(
-    (rawPoint: Point): SnapResult => {
-      if (!snapEnabled) {
-        return { point: rawPoint, kind: 'none', snapped: false, distancePx: Infinity };
-      }
-      const radiusImgPx = SNAP_RADIUS_CSS_PX / Math.max(0.1, view.scale);
-      const res = snapImagePoint(edgeIndex, rawPoint, radiusImgPx);
-      return {
-        ...res,
-        point: clampPoint(res.point, photo.width, photo.height),
-      };
-    },
+    (rawPoint: Point, altKey = false): SnapResult =>
+      resolveLoupeSnap(edgeIndex, rawPoint, {
+        snapEnabled,
+        altKey,
+        viewScale: view.scale,
+        imageWidth: photo.width,
+        imageHeight: photo.height,
+      }),
     [snapEnabled, edgeIndex, view.scale, photo.width, photo.height],
   );
+
+  const applyDragSnap = useCallback(
+    (
+      drag: Extract<DragAction, { type: 'endpoint' | 'place-p1' | 'place-p2' }>,
+      rawImg: Point,
+      clientPoint: Point,
+      isTouch: boolean,
+      altKey: boolean,
+    ) => {
+      const snapped = applySnap(rawImg, altKey);
+      drag.rawPoint = rawImg;
+      drag.clientPoint = clientPoint;
+      drag.isTouch = isTouch;
+
+      if (drag.type === 'endpoint') {
+        let liveLabel: string | null = null;
+        const existing = measurementsRef.current.find((m) => m.id === drag.id);
+        if (existing && calibration) {
+          const nextA = drag.end === 'a' ? snapped.point : existing.a;
+          const nextB = drag.end === 'b' ? snapped.point : existing.b;
+          const mm = measureSegmentMm(calibration, nextA, nextB);
+          liveLabel = mm !== null ? formatDistance(mm, unit) : null;
+        }
+        setMeasurements((prev) =>
+          prev.map((m) => {
+            if (m.id !== drag.id) return m;
+            return drag.end === 'a' ? { ...m, a: snapped.point } : { ...m, b: snapped.point };
+          }),
+        );
+        setLoupe({
+          imagePoint: rawImg,
+          snappedPoint: snapped.snapped ? snapped.point : null,
+          clientPoint,
+          isTouch,
+          label: liveLabel,
+          snapKind: snapped.kind,
+          snapTangent: snapped.tangent,
+        });
+        return;
+      }
+
+      drag.currentPoint = snapped.point;
+      setAimState({ point: snapped.point, snapKind: snapped.kind, tangent: snapped.tangent });
+
+      let label: string | null = null;
+      if (drag.type === 'place-p2' && calibration && draftStart) {
+        const mm = measureSegmentMm(calibration, draftStart, snapped.point);
+        label = mm !== null ? formatDistance(mm, unit) : null;
+      }
+
+      setLoupe({
+        imagePoint: rawImg,
+        snappedPoint: snapped.snapped ? snapped.point : null,
+        clientPoint,
+        isTouch,
+        label,
+        snapKind: snapped.kind,
+        snapTangent: snapped.tangent,
+      });
+    },
+    [applySnap, calibration, draftStart, unit],
+  );
+
+  // Keyboard shortcuts: Escape cancels draft, Delete/Backspace removes selected, Space pans, Alt bypasses snap.
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.code === 'Space') {
+        spacePressedRef.current = true;
+      } else if (e.key === 'Alt') {
+        const drag = dragRef.current;
+        if (
+          drag &&
+          (drag.type === 'endpoint' || drag.type === 'place-p1' || drag.type === 'place-p2')
+        ) {
+          e.preventDefault();
+          applyDragSnap(drag, drag.rawPoint, drag.clientPoint, drag.isTouch, true);
+        }
+      } else if (e.key === 'Escape') {
+        setDraftStart(null);
+        setAimState(null);
+        setPreviewEdge(null);
+      } else if ((e.key === 'Backspace' || e.key === 'Delete') && mode === 'measure' && selectedId) {
+        setMeasurements((prev) => prev.filter((m) => m.id !== selectedId));
+        setSelectedId(null);
+      }
+    };
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code === 'Space') {
+        spacePressedRef.current = false;
+      } else if (e.key === 'Alt') {
+        const drag = dragRef.current;
+        if (
+          drag &&
+          (drag.type === 'endpoint' || drag.type === 'place-p1' || drag.type === 'place-p2')
+        ) {
+          e.preventDefault();
+          applyDragSnap(drag, drag.rawPoint, drag.clientPoint, drag.isTouch, false);
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+    };
+  }, [mode, selectedId, applyDragSnap]);
 
   const zoomAt = useCallback((factor: number, anchorLocal: Point) => {
     setView((prev) => {
@@ -799,12 +907,21 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
       setDraftStart(null);
       setAimState(null);
       setPreviewEdge(null);
-      dragRef.current = { type: 'endpoint', id: bestHit.id, end: bestHit.end };
+      const clientPoint = { x: e.clientX, y: e.clientY };
+      dragRef.current = {
+        type: 'endpoint',
+        id: bestHit.id,
+        end: bestHit.end,
+        rawPoint: bestHit.pt,
+        clientPoint,
+        isTouch,
+      };
       const distMm = distancesMm.get(bestHit.id) ?? null;
-      const snap = applySnap(bestHit.pt);
+      const snap = applySnap(bestHit.pt, e.altKey);
       setLoupe({
         imagePoint: bestHit.pt,
-        clientPoint: { x: e.clientX, y: e.clientY },
+        snappedPoint: snap.snapped ? snap.point : null,
+        clientPoint,
         isTouch,
         label: distMm !== null ? formatDistance(distMm, unit) : null,
         snapKind: snap.kind,
@@ -845,16 +962,24 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
 
     // Measure -> Points mode: press-and-drag magnifier loupe for BOTH Point 1 and Point 2
     const rawImg = clampPoint(toImage(local), photo.width, photo.height);
-    const snapped = applySnap(rawImg);
+    const snapped = applySnap(rawImg, e.altKey);
+    const clientPoint = { x: e.clientX, y: e.clientY };
 
     // Allow repositioning draftStart if user grabs it directly
     if (draftStart && distance(local, toScreen(draftStart)) < hitRadius) {
       setDraftStart(null);
-      dragRef.current = { type: 'place-p1', currentPoint: snapped.point };
+      dragRef.current = {
+        type: 'place-p1',
+        rawPoint: rawImg,
+        currentPoint: snapped.point,
+        clientPoint,
+        isTouch,
+      };
       setAimState({ point: snapped.point, snapKind: snapped.kind, tangent: snapped.tangent });
       setLoupe({
-        imagePoint: snapped.point,
-        clientPoint: { x: e.clientX, y: e.clientY },
+        imagePoint: rawImg,
+        snappedPoint: snapped.snapped ? snapped.point : null,
+        clientPoint,
         isTouch,
         snapKind: snapped.kind,
         snapTangent: snapped.tangent,
@@ -863,22 +988,36 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
     }
 
     if (!draftStart) {
-      dragRef.current = { type: 'place-p1', currentPoint: snapped.point };
+      dragRef.current = {
+        type: 'place-p1',
+        rawPoint: rawImg,
+        currentPoint: snapped.point,
+        clientPoint,
+        isTouch,
+      };
       setAimState({ point: snapped.point, snapKind: snapped.kind, tangent: snapped.tangent });
       setLoupe({
-        imagePoint: snapped.point,
-        clientPoint: { x: e.clientX, y: e.clientY },
+        imagePoint: rawImg,
+        snappedPoint: snapped.snapped ? snapped.point : null,
+        clientPoint,
         isTouch,
         snapKind: snapped.kind,
         snapTangent: snapped.tangent,
       });
     } else {
-      dragRef.current = { type: 'place-p2', currentPoint: snapped.point };
+      dragRef.current = {
+        type: 'place-p2',
+        rawPoint: rawImg,
+        currentPoint: snapped.point,
+        clientPoint,
+        isTouch,
+      };
       const mm = calibration ? measureSegmentMm(calibration, draftStart, snapped.point) : null;
       setAimState({ point: snapped.point, snapKind: snapped.kind, tangent: snapped.tangent });
       setLoupe({
-        imagePoint: snapped.point,
-        clientPoint: { x: e.clientX, y: e.clientY },
+        imagePoint: rawImg,
+        snappedPoint: snapped.snapped ? snapped.point : null,
+        clientPoint,
         isTouch,
         label: mm !== null ? formatDistance(mm, unit) : null,
         snapKind: snapped.kind,
@@ -927,7 +1066,7 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
           setPreviewEdge(hitEdge);
           if (hoverPoint) setHoverPoint(null);
         } else if (draftStart) {
-          const snapped = applySnap(rawImg);
+          const snapped = applySnap(rawImg, e.altKey);
           setHoverPoint({ point: snapped.point, snapKind: snapped.kind, tangent: snapped.tangent });
         } else if (hoverPoint) {
           setHoverPoint(null);
@@ -954,63 +1093,9 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
       return;
     }
 
-    if (drag.type === 'endpoint') {
+    if (drag.type === 'endpoint' || drag.type === 'place-p1' || drag.type === 'place-p2') {
       const rawImg = clampPoint(toImage(local), photo.width, photo.height);
-      const snapped = applySnap(rawImg);
-      let liveLabel: string | null = null;
-      setMeasurements((prev) =>
-        prev.map((m) => {
-          if (m.id !== drag.id) return m;
-          const updated =
-            drag.end === 'a' ? { ...m, a: snapped.point } : { ...m, b: snapped.point };
-          if (calibration) {
-            const mm = measureSegmentMm(calibration, updated.a, updated.b);
-            liveLabel = mm !== null ? formatDistance(mm, unit) : null;
-          }
-          return updated;
-        }),
-      );
-      setLoupe({
-        imagePoint: snapped.point,
-        clientPoint: { x: e.clientX, y: e.clientY },
-        isTouch,
-        label: liveLabel,
-        snapKind: snapped.kind,
-        snapTangent: snapped.tangent,
-      });
-      return;
-    }
-
-    if (drag.type === 'place-p1') {
-      const rawImg = clampPoint(toImage(local), photo.width, photo.height);
-      const snapped = applySnap(rawImg);
-      drag.currentPoint = snapped.point;
-      setAimState({ point: snapped.point, snapKind: snapped.kind, tangent: snapped.tangent });
-      setLoupe({
-        imagePoint: snapped.point,
-        clientPoint: { x: e.clientX, y: e.clientY },
-        isTouch,
-        snapKind: snapped.kind,
-        snapTangent: snapped.tangent,
-      });
-      return;
-    }
-
-    if (drag.type === 'place-p2') {
-      const rawImg = clampPoint(toImage(local), photo.width, photo.height);
-      const snapped = applySnap(rawImg);
-      drag.currentPoint = snapped.point;
-      const mm =
-        calibration && draftStart ? measureSegmentMm(calibration, draftStart, snapped.point) : null;
-      setAimState({ point: snapped.point, snapKind: snapped.kind, tangent: snapped.tangent });
-      setLoupe({
-        imagePoint: snapped.point,
-        clientPoint: { x: e.clientX, y: e.clientY },
-        isTouch,
-        label: mm !== null ? formatDistance(mm, unit) : null,
-        snapKind: snapped.kind,
-        snapTangent: snapped.tangent,
-      });
+      applyDragSnap(drag, rawImg, { x: e.clientX, y: e.clientY }, isTouch, e.altKey);
       return;
     }
 
@@ -1338,15 +1423,22 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
                   </button>
                 </div>
 
-                <button
-                  type="button"
-                  className={`snap-pill ${snapEnabled ? 'active' : ''}`}
-                  aria-pressed={snapEnabled}
-                  onClick={() => setSnapEnabled((v) => !v)}
-                >
-                  <span className="snap-dot" aria-hidden="true" />
-                  <span>Snap</span>
-                </button>
+                {shouldShowSnapToggle(mode, measureTool) ? (
+                  <button
+                    type="button"
+                    className={`snap-pill ${snapEnabled ? 'active' : 'is-off'}`}
+                    aria-pressed={snapEnabled}
+                    title={
+                      snapEnabled
+                        ? 'Edge and corner snap is on (hold Alt while dragging to bypass)'
+                        : 'Edge and corner snap is off'
+                    }
+                    onClick={toggleSnap}
+                  >
+                    <span className="snap-dot" aria-hidden="true" />
+                    <span>{snapEnabled ? 'Snap on' : 'Snap off'}</span>
+                  </button>
+                ) : null}
               </div>
             ) : null}
           </div>
@@ -1387,6 +1479,7 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
           <Loupe
             sourceCanvas={photo.canvas}
             imagePoint={loupe.imagePoint}
+            snappedPoint={loupe.snappedPoint}
             clientPoint={loupe.clientPoint}
             isTouch={loupe.isTouch}
             label={loupe.label}
