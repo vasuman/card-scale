@@ -343,10 +343,45 @@ export function buildEdgeSnapIndex(source: HTMLCanvasElement | RgbaImageInput): 
   }
 
   // Straight line segments from NMS edge ridges
-  const lines = extractStraightLines(ridge, gx, gy, workW, workH, edgeThresh, weakThresh, scale);
+  const rawLines = extractStraightLines(
+    ridge,
+    gx,
+    gy,
+    workW,
+    workH,
+    srcW,
+    srcH,
+    edgeThresh,
+    weakThresh,
+  );
 
-  // Shi-Tomasi corners via 5x5 structure tensor on max-channel gradients
-  const corners = extractCorners(gx, gy, workW, workH, edgeThresh, scale, lines);
+  // Qualifying virtual corner intersections (including across rounded fillets)
+  const virtualCorners = findVirtualCorners(
+    rawLines,
+    mag,
+    workW,
+    workH,
+    srcW,
+    srcH,
+    edgeThresh,
+    scale,
+  );
+
+  // Extend Auto-edge straight segments to nearby qualifying virtual outer corners
+  const lines = extendLinesToVirtualCorners(rawLines, virtualCorners, scale);
+
+  // Shi-Tomasi corners merged with crisp virtual corners (virtual corners take priority)
+  const corners = extractCorners(
+    gx,
+    gy,
+    workW,
+    workH,
+    srcW,
+    srcH,
+    edgeThresh,
+    scale,
+    virtualCorners,
+  );
 
   return {
     srcW,
@@ -377,15 +412,37 @@ interface RawSegment {
   strength: number;
 }
 
+interface VirtualCorner {
+  i: number;
+  j: number;
+  end1: 'a' | 'b';
+  end2: 'a' | 'b';
+  x: number;
+  y: number;
+  out1: number;
+  out2: number;
+  sinAng: number;
+  strength: number;
+}
+
+function workToSrc(wCoord: number, invScale: number): number {
+  return (wCoord + 0.5) * invScale - 0.5;
+}
+
+function srcToWork(sCoord: number, scale: number): number {
+  return (sCoord + 0.5) * scale - 0.5;
+}
+
 function extractStraightLines(
   ridge: Float32Array,
   gx: Float32Array,
   gy: Float32Array,
   w: number,
   h: number,
+  srcW: number,
+  srcH: number,
   strongThresh: number,
   weakThresh: number,
-  scale: number,
 ): DetectedEdgeLine[] {
   const n = w * h;
   const visited = new Uint8Array(n);
@@ -591,18 +648,227 @@ function extractStraightLines(
     merged.push(cur);
   }
 
-  const invScale = 1 / scale;
+  const invScaleX = srcW / w;
+  const invScaleY = srcH / h;
   return merged
     .sort((a, b) => b.length * b.strength - a.length * a.strength)
     .slice(0, 90)
-    .map((seg) => ({
-      a: { x: seg.x0 * invScale, y: seg.y0 * invScale },
-      b: { x: seg.x1 * invScale, y: seg.y1 * invScale },
-      lengthPx: seg.length * invScale,
-      strength: seg.strength,
-      tx: seg.tx,
-      ty: seg.ty,
-    }));
+    .map((seg) => {
+      const ax = workToSrc(seg.x0, invScaleX);
+      const ay = workToSrc(seg.y0, invScaleY);
+      const bx = workToSrc(seg.x1, invScaleX);
+      const by = workToSrc(seg.y1, invScaleY);
+      const lengthPx = Math.hypot(bx - ax, by - ay);
+      const invLen = lengthPx > 1e-6 ? 1 / lengthPx : 1;
+      return {
+        a: { x: ax, y: ay },
+        b: { x: bx, y: by },
+        lengthPx,
+        strength: seg.strength,
+        tx: (bx - ax) * invLen,
+        ty: (by - ay) * invLen,
+      };
+    });
+}
+
+function hasFilletEdgeSupport(
+  e1: Point,
+  corner: Point,
+  e2: Point,
+  mag: Float32Array,
+  workW: number,
+  workH: number,
+  scaleX: number,
+  scaleY: number,
+  supportThresh: number,
+): boolean {
+  const samples = 7;
+  let hits = 0;
+
+  // Rational quadratic Bezier with middle weight sqrt(2)/2 traces the exact
+  // circular/perspective-elliptical fillet arc tangent to both segments.
+  for (let s = 1; s <= samples; s++) {
+    const u = s / (samples + 1);
+    const omt = 1 - u;
+    const w0 = omt * omt;
+    const w1 = 2 * Math.SQRT1_2 * u * omt;
+    const w2 = u * u;
+    const wSum = w0 + w1 + w2;
+    const px = (w0 * e1.x + w1 * corner.x + w2 * e2.x) / wSum;
+    const py = (w0 * e1.y + w1 * corner.y + w2 * e2.y) / wSum;
+
+    const wx = Math.round(srcToWork(px, scaleX));
+    const wy = Math.round(srcToWork(py, scaleY));
+    let found = false;
+    for (let dy = -2; dy <= 2 && !found; dy++) {
+      const yy = wy + dy;
+      if (yy < 1 || yy >= workH - 1) continue;
+      const row = yy * workW;
+      for (let dx = -2; dx <= 2; dx++) {
+        const xx = wx + dx;
+        if (xx < 1 || xx >= workW - 1) continue;
+        if (mag[row + xx] >= supportThresh) {
+          found = true;
+          break;
+        }
+      }
+    }
+    if (found) hits++;
+  }
+
+  return hits >= 5;
+}
+
+function findVirtualCorners(
+  lines: readonly DetectedEdgeLine[],
+  mag: Float32Array,
+  workW: number,
+  workH: number,
+  srcW: number,
+  srcH: number,
+  edgeThresh: number,
+  scale: number,
+): VirtualCorner[] {
+  const invScale = 1 / scale;
+  const scaleX = workW / srcW;
+  const scaleY = workH / srcH;
+  const inwardTol = 5 * invScale;
+  const filletCheckThreshPx = 5 * invScale;
+  const supportThresh = edgeThresh * 0.4;
+  const maxAbsExtPx = 28 * invScale;
+  const minExtPx = 6 * invScale;
+
+  const maxExtFor = (lenPx: number) =>
+    Math.min(maxAbsExtPx, Math.max(minExtPx, 0.25 * lenPx));
+
+  const candidates: VirtualCorner[] = [];
+  const limit = Math.min(lines.length, 60);
+
+  for (let i = 0; i < limit; i++) {
+    const l1 = lines[i];
+    const cap1 = maxExtFor(l1.lengthPx);
+
+    for (let j = i + 1; j < limit; j++) {
+      const l2 = lines[j];
+      const det = l1.tx * l2.ty - l1.ty * l2.tx;
+      const sinAng = Math.abs(det);
+      if (sinAng < 0.34) continue; // require >= ~20 deg angle between edges
+
+      const dx = l2.a.x - l1.a.x;
+      const dy = l2.a.y - l1.a.y;
+      const t1 = (dx * l2.ty - dy * l2.tx) / det;
+      const t2 = (dx * l1.ty - dy * l1.tx) / det;
+
+      const out1 = t1 < 0 ? -t1 : t1 > l1.lengthPx ? t1 - l1.lengthPx : 0;
+      const out2 = t2 < 0 ? -t2 : t2 > l2.lengthPx ? t2 - l2.lengthPx : 0;
+      const in1 = t1 < 0 || t1 > l1.lengthPx ? 0 : Math.min(t1, l1.lengthPx - t1);
+      const in2 = t2 < 0 || t2 > l2.lengthPx ? 0 : Math.min(t2, l2.lengthPx - t2);
+
+      if (in1 > inwardTol || in2 > inwardTol) continue;
+      if (out1 > cap1 || out2 > maxExtFor(l2.lengthPx)) continue;
+
+      const ix = l1.a.x + t1 * l1.tx;
+      const iy = l1.a.y + t1 * l1.ty;
+      if (ix < 0 || ix > srcW || iy < 0 || iy > srcH) continue;
+
+      const end1: 'a' | 'b' = Math.abs(t1) <= Math.abs(t1 - l1.lengthPx) ? 'a' : 'b';
+      const end2: 'a' | 'b' = Math.abs(t2) <= Math.abs(t2 - l2.lengthPx) ? 'a' : 'b';
+
+      // For non-trivial gaps beyond sharp corners, verify real edge continuity
+      // across the fillet arc so separate objects across empty space never bridge.
+      if (Math.max(out1, out2) > filletCheckThreshPx) {
+        const e1 = end1 === 'a' ? l1.a : l1.b;
+        const e2 = end2 === 'a' ? l2.a : l2.b;
+        if (
+          !hasFilletEdgeSupport(
+            e1,
+            { x: ix, y: iy },
+            e2,
+            mag,
+            workW,
+            workH,
+            scaleX,
+            scaleY,
+            supportThresh,
+          )
+        ) {
+          continue;
+        }
+      }
+
+      candidates.push({
+        i,
+        j,
+        end1,
+        end2,
+        x: ix,
+        y: iy,
+        out1,
+        out2,
+        sinAng,
+        strength: Math.max(l1.strength, l2.strength) * 1.15,
+      });
+    }
+  }
+
+  return candidates;
+}
+
+function extendLinesToVirtualCorners(
+  rawLines: readonly DetectedEdgeLine[],
+  virtualCorners: readonly VirtualCorner[],
+  scale: number,
+): DetectedEdgeLine[] {
+  const invScale = 1 / scale;
+  const minSinAngForExtension = 0.45; // >= ~27 deg prevents glancing far-field projections
+  const bestA = new Array<{ pt: Point; out: number } | null>(rawLines.length).fill(null);
+  const bestB = new Array<{ pt: Point; out: number } | null>(rawLines.length).fill(null);
+
+  const consider = (
+    lineIdx: number,
+    otherIdx: number,
+    end: 'a' | 'b',
+    out: number,
+    sinAng: number,
+    pt: Point,
+  ) => {
+    if (out <= 0 || sinAng < minSinAngForExtension) return;
+    const line = rawLines[lineIdx];
+    const other = rawLines[otherIdx];
+    if (out > 3 * invScale && other.lengthPx < Math.max(18 * invScale, 0.08 * line.lengthPx)) {
+      return;
+    }
+    const target = end === 'a' ? bestA : bestB;
+    const prev = target[lineIdx];
+    if (!prev || out < prev.out) {
+      target[lineIdx] = { pt, out };
+    }
+  };
+
+  for (let k = 0; k < virtualCorners.length; k++) {
+    const vc = virtualCorners[k];
+    const pt = { x: vc.x, y: vc.y };
+    consider(vc.i, vc.j, vc.end1, vc.out1, vc.sinAng, pt);
+    consider(vc.j, vc.i, vc.end2, vc.out2, vc.sinAng, pt);
+  }
+
+  return rawLines.map((line, idx) => {
+    const extA = bestA[idx];
+    const extB = bestB[idx];
+    if (!extA && !extB) return line;
+    const a = extA ? extA.pt : line.a;
+    const b = extB ? extB.pt : line.b;
+    const lengthPx = Math.hypot(b.x - a.x, b.y - a.y);
+    if (lengthPx <= 1e-6) return line;
+    return {
+      a,
+      b,
+      lengthPx,
+      strength: line.strength,
+      tx: (b.x - a.x) / lengthPx,
+      ty: (b.y - a.y) / lengthPx,
+    };
+  });
 }
 
 function extractCorners(
@@ -610,9 +876,11 @@ function extractCorners(
   gy: Float32Array,
   w: number,
   h: number,
+  srcW: number,
+  srcH: number,
   edgeThresh: number,
   scale: number,
-  lines: DetectedEdgeLine[],
+  virtualCorners: readonly VirtualCorner[],
 ): SnapCorner[] {
   const n = w * h;
   const ixx = new Float32Array(n);
@@ -654,7 +922,9 @@ function extractCorners(
   const minFloor = edgeThresh * edgeThresh * 0.22;
   const cornerThresh = Math.max(minFloor, maxResp * 0.035);
   const invScale = 1 / scale;
-  const corners: SnapCorner[] = [];
+  const invScaleX = srcW / w;
+  const invScaleY = srcH / h;
+  const stCorners: SnapCorner[] = [];
 
   for (let y = 4; y < h - 4; y++) {
     const row = y * w;
@@ -686,45 +956,44 @@ function extractCorners(
       const subX = Math.abs(dxDen) > 1e-6 ? Math.max(-0.5, Math.min(0.5, (0.5 * (rxm - rxp)) / dxDen)) : 0;
       const subY = Math.abs(dyDen) > 1e-6 ? Math.max(-0.5, Math.min(0.5, (0.5 * (rym - ryp)) / dyDen)) : 0;
 
-      corners.push({
-        x: (x + subX) * invScale,
-        y: (y + subY) * invScale,
+      stCorners.push({
+        x: workToSrc(x + subX, invScaleX),
+        y: workToSrc(y + subY, invScaleY),
         strength: Math.sqrt(v),
       });
     }
   }
 
-  // Add intersections of nearby non-parallel straight edges as crisp virtual corners
-  const maxExtPx = 10 * invScale;
-  const topLines = lines.slice(0, 40);
-  for (let i = 0; i < topLines.length; i++) {
-    const l1 = topLines[i];
-    for (let j = i + 1; j < topLines.length; j++) {
-      const l2 = topLines[j];
-      const det = l1.tx * l2.ty - l1.ty * l2.tx;
-      if (Math.abs(det) < 0.34) continue; // require >= ~20 deg angle between edges
+  // Deduplicate virtual corners against each other (strongest wins)
+  const sortedVirtual = [...virtualCorners].sort((a, b) => b.strength - a.strength);
+  const keptVirtual: Array<{ corner: SnapCorner; suppressRadius: number }> = [];
+  const virtDupRadius = 4 * invScale;
 
-      const dx = l2.a.x - l1.a.x;
-      const dy = l2.a.y - l1.a.y;
-      const t1 = (dx * l2.ty - dy * l2.tx) / det;
-      const t2 = (dx * l1.ty - dy * l1.tx) / det;
+  for (let i = 0; i < sortedVirtual.length; i++) {
+    const vc = sortedVirtual[i];
+    const dup = keptVirtual.some(
+      (k) => Math.hypot(k.corner.x - vc.x, k.corner.y - vc.y) < virtDupRadius,
+    );
+    if (!dup) {
+      const maxOut = Math.max(vc.out1, vc.out2);
+      const suppressRadius = Math.max(5 * invScale, Math.min(14 * invScale, maxOut * 0.95));
+      keptVirtual.push({
+        corner: { x: vc.x, y: vc.y, strength: vc.strength },
+        suppressRadius,
+      });
+    }
+  }
 
-      const nearEnd1 = Math.min(Math.abs(t1), Math.abs(t1 - l1.lengthPx));
-      const nearEnd2 = Math.min(Math.abs(t2), Math.abs(t2 - l2.lengthPx));
-      if (nearEnd1 > maxExtPx || nearEnd2 > maxExtPx) continue;
-
-      const ix = l1.a.x + t1 * l1.tx;
-      const iy = l1.a.y + t1 * l1.ty;
-      if (ix < 0 || ix > w * invScale || iy < 0 || iy > h * invScale) continue;
-
-      const dup = corners.some((c) => Math.hypot(c.x - ix, c.y - iy) < 5 * invScale);
-      if (!dup) {
-        corners.push({
-          x: ix,
-          y: iy,
-          strength: Math.max(l1.strength, l2.strength) * 1.15,
-        });
-      }
+  // Crisp line-intersection virtual corners replace nearby blurred/interior
+  // Shi-Tomasi fillet corners so magnetic snap locks onto true outer corners.
+  const corners: SnapCorner[] = keptVirtual.map((k) => k.corner);
+  for (let i = 0; i < stCorners.length; i++) {
+    const st = stCorners[i];
+    const suppressed = keptVirtual.some(
+      (k) => Math.hypot(st.x - k.corner.x, st.y - k.corner.y) < k.suppressRadius,
+    );
+    if (!suppressed) {
+      corners.push(st);
     }
   }
 
@@ -817,9 +1086,11 @@ export function snapImagePoint(
   }
 
   // 3. NMS edge ridge pixels with parabolic sub-pixel refinement along gradient normal
-  const { workW, workH, scale, ridge, mag, gx, gy, edgeThresh } = index;
-  const wx = rawPoint.x * scale;
-  const wy = rawPoint.y * scale;
+  const { srcW, srcH, workW, workH, scale, ridge, mag, gx, gy, edgeThresh } = index;
+  const scaleX = workW / srcW;
+  const scaleY = workH / srcH;
+  const wx = srcToWork(rawPoint.x, scaleX);
+  const wy = srcToWork(rawPoint.y, scaleY);
   const rWork = Math.max(1, Math.ceil(searchRadiusPx * scale));
   const x0 = Math.max(1, Math.floor(wx - rWork));
   const x1 = Math.min(workW - 2, Math.ceil(wx + rWork));
@@ -866,10 +1137,11 @@ export function snapImagePoint(
     const denom = mMinus - 2 * bm + mPlus;
     const offset = Math.abs(denom) > 1e-6 ? Math.max(-0.5, Math.min(0.5, (0.5 * (mMinus - mPlus)) / denom)) : 0;
 
-    const invScale = 1 / scale;
+    const invScaleX = srcW / workW;
+    const invScaleY = srcH / workH;
     const snappedPt = {
-      x: (bx + offset * nx) * invScale,
-      y: (by + offset * ny) * invScale,
+      x: workToSrc(bx + offset * nx, invScaleX),
+      y: workToSrc(by + offset * ny, invScaleY),
     };
 
     return {

@@ -308,4 +308,132 @@ describe('middle-65% Huber-IRLS straight-edge refinement', () => {
       expect(errPx).toBeLessThan(0.6);
     }
   });
+
+  it('centers dark-on-light and light-on-dark physical sRGB edges without gamma inward/outward bias', () => {
+    const linearToSrgb255 = (lin: number): number => {
+      const c = Math.max(0, Math.min(1, lin));
+      const s = c <= 0.0031308 ? 12.92 * c : 1.055 * c ** (1 / 2.4) - 0.055;
+      return Math.round(s * 255);
+    };
+
+    const renderOpticalSrgbCard = (
+      width: number,
+      height: number,
+      trueCornersPx: Quad,
+      cardLin: readonly [number, number, number],
+      bgLin: readonly [number, number, number],
+    ): Uint8ClampedArray => {
+      const cardWorld: Quad = [
+        { x: 0, y: 0 },
+        { x: ID1_WIDTH_MM, y: 0 },
+        { x: ID1_WIDTH_MM, y: ID1_HEIGHT_MM },
+        { x: 0, y: ID1_HEIGHT_MM },
+      ];
+      const pxToMm = computeHomography(trueCornersPx, cardWorld);
+      const rgba = new Uint8ClampedArray(width * height * 4);
+      // Smooth optical PSF blur (sigma ~ 0.9 px) rendered in linear light, then sRGB-encoded.
+      const psfSigmaMm = 0.25;
+      const erfApprox = (z: number) => {
+        const sign = z < 0 ? -1 : 1;
+        const a = Math.abs(z);
+        const t = 1 / (1 + 0.3275911 * a);
+        const y =
+          1 -
+          (((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t +
+            0.254829592) *
+            t) *
+            Math.exp(-a * a);
+        return sign * y;
+      };
+
+      for (let y = 0; y < height; y++) {
+        for (let x = 0; x < width; x++) {
+          const pMm = projectPoint(pxToMm, { x, y });
+          const sdf = pMm ? roundedId1SdfMm(pMm.x, pMm.y) : 10;
+          const cov = 0.5 * (1 - erfApprox(sdf / (Math.SQRT2 * psfSigmaMm)));
+          const idx = (y * width + x) * 4;
+          rgba[idx] = linearToSrgb255(bgLin[0] * (1 - cov) + cardLin[0] * cov);
+          rgba[idx + 1] = linearToSrgb255(bgLin[1] * (1 - cov) + cardLin[1] * cov);
+          rgba[idx + 2] = linearToSrgb255(bgLin[2] * (1 - cov) + cardLin[2] * cov);
+          rgba[idx + 3] = 255;
+        }
+      }
+      return rgba;
+    };
+
+    const width = 560;
+    const height = 420;
+    const trueCorners: Quad = [
+      { x: 140.4, y: 112.6 },
+      { x: 398.7, y: 103.8 },
+      { x: 422.5, y: 266.2 },
+      { x: 126.9, y: 277.4 },
+    ];
+    const roughCorners: Quad = [
+      { x: trueCorners[0].x + 3.5, y: trueCorners[0].y + 3.1 },
+      { x: trueCorners[1].x - 3.2, y: trueCorners[1].y + 2.8 },
+      { x: trueCorners[2].x - 3.8, y: trueCorners[2].y - 3.0 },
+      { x: trueCorners[3].x + 3.1, y: trueCorners[3].y - 3.4 },
+    ];
+
+    const trueCal = createCardCalibration(trueCorners)!;
+    const segA = projectPoint(trueCal.mmToPx, { x: -30, y: 80 })!;
+    const segB = projectPoint(trueCal.mmToPx, { x: 270, y: 80 })!;
+    const expectedMm = 300.0;
+
+    const cardWidth = (q: Quad) => 0.5 * (Math.hypot(q[1].x - q[0].x, q[1].y - q[0].y) + Math.hypot(q[2].x - q[3].x, q[2].y - q[3].y));
+    const cardHeight = (q: Quad) => 0.5 * (Math.hypot(q[2].x - q[1].x, q[2].y - q[1].y) + Math.hypot(q[3].x - q[0].x, q[3].y - q[0].y));
+
+    // 1. Dark card (sRGB ~26) on bright desk (sRGB ~196): gamma space pulls edges inward ~0.25 px/edge.
+    const darkOnLightRgba = renderOpticalSrgbCard(
+      width,
+      height,
+      trueCorners,
+      [0.01, 0.015, 0.025],
+      [0.58, 0.55, 0.51],
+    );
+    const darkOnLightLuma = extractLuma(darkOnLightRgba, width, height);
+
+    let darkRgbaQuad: Quad = trueCorners;
+    for (const [idx, buf] of [darkOnLightRgba, darkOnLightLuma].entries()) {
+      const res = refineCardQuad(buf, width, height, roughCorners);
+      expect(res.snappedEdges).toBe(4);
+      if (idx === 0) darkRgbaQuad = res.quad;
+      for (let i = 0; i < 4; i++) {
+        const errPx = Math.hypot(
+          res.quad[i].x - trueCorners[i].x,
+          res.quad[i].y - trueCorners[i].y,
+        );
+        expect(errPx).toBeLessThan(0.2);
+      }
+      const cal = createCardCalibration(res.quad)!;
+      const measuredMm = measureSegmentMm(cal, segA, segB)!;
+      expect(Math.abs(measuredMm - expectedMm) / expectedMm).toBeLessThan(0.0025);
+    }
+
+    // 2. Light card (sRGB ~220) on dark desk (sRGB ~28): opposite contrast polarity must also stay unbiased.
+    const lightOnDarkRgba = renderOpticalSrgbCard(
+      width,
+      height,
+      trueCorners,
+      [0.58, 0.55, 0.51],
+      [0.01, 0.015, 0.025],
+    );
+    const lightRes = refineCardQuad(lightOnDarkRgba, width, height, roughCorners);
+    expect(lightRes.snappedEdges).toBe(4);
+    for (let i = 0; i < 4; i++) {
+      const errPx = Math.hypot(
+        lightRes.quad[i].x - trueCorners[i].x,
+        lightRes.quad[i].y - trueCorners[i].y,
+      );
+      expect(errPx).toBeLessThan(0.2);
+    }
+    const lightCal = createCardCalibration(lightRes.quad)!;
+    const lightMeasuredMm = measureSegmentMm(lightCal, segA, segB)!;
+    expect(Math.abs(lightMeasuredMm - expectedMm) / expectedMm).toBeLessThan(0.0025);
+
+    // Opposite polarities must yield matching card dimensions (in gamma space they diverge by ~1 px).
+    expect(Math.abs(cardWidth(darkRgbaQuad) - cardWidth(lightRes.quad))).toBeLessThan(0.1);
+    expect(Math.abs(cardHeight(darkRgbaQuad) - cardHeight(lightRes.quad))).toBeLessThan(0.1);
+  });
 });
