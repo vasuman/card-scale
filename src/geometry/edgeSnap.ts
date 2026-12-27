@@ -19,6 +19,16 @@ export interface DetectedEdgeLine {
 
 export type SnapKind = 'none' | 'edge' | 'corner';
 
+export interface SnapTargets {
+  corners: boolean;
+  edges: boolean;
+}
+
+export const DEFAULT_SNAP_TARGETS: Readonly<SnapTargets> = {
+  corners: true,
+  edges: true,
+};
+
 export interface SnapResult {
   point: Point;
   kind: SnapKind;
@@ -1022,36 +1032,39 @@ export function snapImagePoint(
   index: EdgeSnapIndex,
   rawPoint: Point,
   searchRadiusPx: number,
+  targets: SnapTargets = DEFAULT_SNAP_TARGETS,
 ): SnapResult {
-  if (searchRadiusPx <= 0.5) {
+  if (searchRadiusPx <= 0.5 || (!targets.corners && !targets.edges)) {
     return { point: rawPoint, kind: 'none', snapped: false, distancePx: Infinity };
   }
 
   // 1. Corners (highest priority, generous capture radius for crisp corner lock)
-  const cornerRadius = searchRadiusPx * 1.2;
-  let bestCorner: SnapCorner | null = null;
-  let bestCornerDist = Infinity;
-  let bestCornerScore = Infinity;
+  if (targets.corners) {
+    const cornerRadius = searchRadiusPx * 1.2;
+    let bestCorner: SnapCorner | null = null;
+    let bestCornerDist = Infinity;
+    let bestCornerScore = Infinity;
 
-  for (let i = 0; i < index.corners.length; i++) {
-    const c = index.corners[i];
-    const d = Math.hypot(c.x - rawPoint.x, c.y - rawPoint.y);
-    if (d > cornerRadius) continue;
-    const score = d / (0.85 + 0.15 * Math.min(3, c.strength / Math.max(1, index.edgeThresh)));
-    if (score < bestCornerScore) {
-      bestCornerScore = score;
-      bestCorner = c;
-      bestCornerDist = d;
+    for (let i = 0; i < index.corners.length; i++) {
+      const c = index.corners[i];
+      const d = Math.hypot(c.x - rawPoint.x, c.y - rawPoint.y);
+      if (d > cornerRadius) continue;
+      const score = d / (0.85 + 0.15 * Math.min(3, c.strength / Math.max(1, index.edgeThresh)));
+      if (score < bestCornerScore) {
+        bestCornerScore = score;
+        bestCorner = c;
+        bestCornerDist = d;
+      }
     }
-  }
 
-  if (bestCorner) {
-    return {
-      point: { x: bestCorner.x, y: bestCorner.y },
-      kind: 'corner',
-      snapped: true,
-      distancePx: bestCornerDist,
-    };
+    if (bestCorner) {
+      return {
+        point: { x: bestCorner.x, y: bestCorner.y },
+        kind: 'corner',
+        snapped: true,
+        distancePx: bestCornerDist,
+      };
+    }
   }
 
   // 2. Detected straight line segments (smooth sub-pixel projection + endpoint lock)
@@ -1059,9 +1072,29 @@ export function snapImagePoint(
   let bestLineDist = searchRadiusPx;
   let bestLineTangent: Point | undefined;
   let bestLineIsEndpoint = false;
+  const endpointRadius = searchRadiusPx * 0.78;
 
   for (let i = 0; i < index.lines.length; i++) {
     const line = index.lines[i];
+    const nearStart = Math.hypot(rawPoint.x - line.a.x, rawPoint.y - line.a.y);
+    const nearEnd = Math.hypot(rawPoint.x - line.b.x, rawPoint.y - line.b.y);
+
+    if (!targets.edges) {
+      if (targets.corners && nearStart <= endpointRadius && nearStart < bestLineDist) {
+        bestLineDist = nearStart;
+        bestLinePt = line.a;
+        bestLineIsEndpoint = true;
+        bestLineTangent = { x: line.tx, y: line.ty };
+      }
+      if (targets.corners && nearEnd <= endpointRadius && nearEnd < bestLineDist) {
+        bestLineDist = nearEnd;
+        bestLinePt = line.b;
+        bestLineIsEndpoint = true;
+        bestLineTangent = { x: line.tx, y: line.ty };
+      }
+      continue;
+    }
+
     const dx = rawPoint.x - line.a.x;
     const dy = rawPoint.y - line.a.y;
     const t = dx * line.tx + dy * line.ty;
@@ -1072,12 +1105,10 @@ export function snapImagePoint(
 
     if (d < bestLineDist) {
       bestLineDist = d;
-      const nearStart = Math.hypot(rawPoint.x - line.a.x, rawPoint.y - line.a.y);
-      const nearEnd = Math.hypot(rawPoint.x - line.b.x, rawPoint.y - line.b.y);
-      if (nearStart <= searchRadiusPx * 0.78) {
+      if (targets.corners && nearStart <= endpointRadius) {
         bestLinePt = line.a;
         bestLineIsEndpoint = true;
-      } else if (nearEnd <= searchRadiusPx * 0.78) {
+      } else if (targets.corners && nearEnd <= endpointRadius) {
         bestLinePt = line.b;
         bestLineIsEndpoint = true;
       } else {
@@ -1096,6 +1127,10 @@ export function snapImagePoint(
       distancePx: bestLineDist,
       tangent: bestLineTangent,
     };
+  }
+
+  if (!targets.edges) {
+    return { point: rawPoint, kind: 'none', snapped: false, distancePx: Infinity };
   }
 
   // 3. NMS edge ridge pixels with parabolic sub-pixel refinement along gradient normal

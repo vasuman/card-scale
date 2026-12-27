@@ -32,11 +32,17 @@ import {
 import type { LoadedPhoto } from './imageLoader';
 import { Loupe } from './Loupe';
 import {
-  readSnapPreference,
+  getSnapPillState,
+  isSnapActive,
+  readSnapSettings,
   resolveLoupeSnap,
   shouldShowSnapToggle,
-  writeSnapPreference,
+  toggleSnapMaster,
+  toggleSnapTarget,
+  writeSnapSettings,
   type MeasureTool,
+  type SnapSettings,
+  type SnapTargetKey,
   type WorkspaceMode,
 } from './loupeSnap';
 import { MeasurementDrawer } from './MeasurementDrawer';
@@ -193,11 +199,13 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
   );
   const [mode, setMode] = useState<WorkspaceMode>('card');
   const [measureTool, setMeasureTool] = useState<MeasureTool>('points');
-  const [snapEnabled, setSnapEnabled] = useState<boolean>(() => readSnapPreference());
+  const [snapSettings, setSnapSettings] = useState<SnapSettings>(() => readSnapSettings());
+  const [snapMenuOpen, setSnapMenuOpen] = useState(false);
   const [unit, setUnit] = useState<Unit>('cm');
   const [resnapFeedback, setResnapFeedback] = useState<string | null>(null);
   const [fontReadyTick, setFontReadyTick] = useState(0);
   const resnapTimeoutRef = useRef<number | null>(null);
+  const snapControlRef = useRef<HTMLDivElement | null>(null);
 
   const quad = detection.quad;
   const detecting = isDetectingPhase(detection.phase);
@@ -311,6 +319,7 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
     setPreviewEdge(null);
     setLoupe(null);
     setResnapFeedback(null);
+    setSnapMenuOpen(false);
 
     detectCardInCanvas(photo.canvas, photo.luma, undefined, {
       onStage: (stage) => {
@@ -340,11 +349,41 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
     };
   }, [photo]);
 
-  const toggleSnap = useCallback(() => {
-    const next = !snapEnabled;
-    setSnapEnabled(next);
-    writeSnapPreference(next);
-  }, [snapEnabled]);
+  const handleToggleSnapMaster = useCallback(() => {
+    setSnapSettings((prev) => {
+      const next = toggleSnapMaster(prev);
+      writeSnapSettings(next);
+      return next;
+    });
+  }, []);
+
+  const handleToggleSnapTarget = useCallback((target: SnapTargetKey) => {
+    setSnapSettings((prev) => {
+      const next = toggleSnapTarget(prev, target);
+      writeSnapSettings(next);
+      return next;
+    });
+  }, []);
+
+  // Dismiss the Snap target popover on outside click/tap.
+  useEffect(() => {
+    if (!snapMenuOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      const container = snapControlRef.current;
+      if (container && e.target instanceof Node && !container.contains(e.target)) {
+        setSnapMenuOpen(false);
+      }
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    return () => document.removeEventListener('pointerdown', onPointerDown);
+  }, [snapMenuOpen]);
+
+  // Close the Snap target popover whenever it is no longer visible.
+  useEffect(() => {
+    if (!shouldShowSnapToggle(mode, measureTool)) {
+      setSnapMenuOpen(false);
+    }
+  }, [mode, measureTool]);
 
   const toScreen = useCallback(
     (p: Point): Point => ({
@@ -365,13 +404,14 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
   const applySnap = useCallback(
     (rawPoint: Point, altKey = false): SnapResult =>
       resolveLoupeSnap(edgeIndex, rawPoint, {
-        snapEnabled,
+        snapEnabled: snapSettings.enabled,
+        snapTargets: snapSettings.targets,
         altKey,
         viewScale: view.scale,
         imageWidth: photo.width,
         imageHeight: photo.height,
       }),
-    [snapEnabled, edgeIndex, view.scale, photo.width, photo.height],
+    [snapSettings, edgeIndex, view.scale, photo.width, photo.height],
   );
 
   const applyDragSnap = useCallback(
@@ -452,6 +492,10 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
           applyDragSnap(drag, drag.rawPoint, drag.clientPoint, drag.isTouch, true);
         }
       } else if (e.key === 'Escape') {
+        if (snapMenuOpen) {
+          setSnapMenuOpen(false);
+          return;
+        }
         setDraftStart(null);
         setAimState(null);
         setPreviewEdge(null);
@@ -480,7 +524,7 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
     };
-  }, [mode, selectedId, applyDragSnap]);
+  }, [mode, selectedId, applyDragSnap, snapMenuOpen]);
 
   const zoomAt = useCallback((factor: number, anchorLocal: Point) => {
     setView((prev) => {
@@ -852,6 +896,10 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
   };
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (snapMenuOpen) {
+      setSnapMenuOpen(false);
+      return;
+    }
     try {
       e.currentTarget.setPointerCapture(e.pointerId);
     } catch {
@@ -1315,6 +1363,9 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
       ? getDetectingCopy(detection.phase)
       : null;
 
+  const snapPill = getSnapPillState(snapSettings);
+  const snapMasterActive = isSnapActive(snapSettings);
+
   return (
     <div className="workspace" data-detection-phase={detection.phase}>
       <header className="topbar">
@@ -1461,20 +1512,136 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
                 </div>
 
                 {shouldShowSnapToggle(mode, measureTool) ? (
-                  <button
-                    type="button"
-                    className={`snap-pill ${snapEnabled ? 'active' : 'is-off'}`}
-                    aria-pressed={snapEnabled}
-                    title={
-                      snapEnabled
-                        ? 'Edge and corner snap is on (hold Alt while dragging to bypass)'
-                        : 'Edge and corner snap is off'
-                    }
-                    onClick={toggleSnap}
-                  >
-                    <span className="snap-dot" aria-hidden="true" />
-                    <span>{snapEnabled ? 'Snap on' : 'Snap off'}</span>
-                  </button>
+                  <div className="snap-control" ref={snapControlRef}>
+                    <button
+                      type="button"
+                      className={`snap-pill ${snapPill.active ? 'active' : 'is-off'} ${
+                        snapMenuOpen ? 'is-open' : ''
+                      }`}
+                      aria-haspopup="true"
+                      aria-expanded={snapMenuOpen}
+                      aria-controls="snap-settings-popover"
+                      title={snapPill.tooltip}
+                      onClick={() => setSnapMenuOpen((open) => !open)}
+                    >
+                      <span className="snap-dot" aria-hidden="true" />
+                      <span>{snapPill.label}</span>
+                      <svg
+                        className={`snap-chevron ${snapMenuOpen ? 'rotated' : ''}`}
+                        width="12"
+                        height="12"
+                        viewBox="0 0 12 12"
+                        fill="none"
+                        aria-hidden="true"
+                      >
+                        <path
+                          d="M3 4.5L6 7.5L9 4.5"
+                          stroke="currentColor"
+                          strokeWidth="1.5"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                        />
+                      </svg>
+                    </button>
+
+                    {snapMenuOpen ? (
+                      <div
+                        id="snap-settings-popover"
+                        className="snap-popover"
+                        role="group"
+                        aria-label="Snap targets"
+                      >
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={snapMasterActive}
+                          className="snap-menu-row snap-menu-master"
+                          onClick={handleToggleSnapMaster}
+                        >
+                          <span className="snap-menu-label">Snap</span>
+                          <span
+                            className={`snap-switch ${snapMasterActive ? 'is-on' : ''}`}
+                            aria-hidden="true"
+                          >
+                            <span className="snap-switch-thumb" />
+                          </span>
+                        </button>
+
+                        <div className="snap-menu-divider" role="separator" />
+
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={snapSettings.targets.corners}
+                          className={`snap-menu-row ${!snapMasterActive ? 'is-muted' : ''}`}
+                          onClick={() => handleToggleSnapTarget('corners')}
+                        >
+                          <span className="snap-menu-item-info">
+                            <svg
+                              className="snap-menu-icon"
+                              width="14"
+                              height="14"
+                              viewBox="0 0 14 14"
+                              fill="none"
+                              aria-hidden="true"
+                            >
+                              <path
+                                d="M7 2.25L11.75 7L7 11.75L2.25 7L7 2.25Z"
+                                stroke="currentColor"
+                                strokeWidth="1.4"
+                                strokeLinejoin="round"
+                              />
+                            </svg>
+                            <span className="snap-menu-label">Corners</span>
+                          </span>
+                          <span
+                            className={`snap-switch ${
+                              snapSettings.targets.corners ? 'is-on' : ''
+                            }`}
+                            aria-hidden="true"
+                          >
+                            <span className="snap-switch-thumb" />
+                          </span>
+                        </button>
+
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={snapSettings.targets.edges}
+                          className={`snap-menu-row ${!snapMasterActive ? 'is-muted' : ''}`}
+                          onClick={() => handleToggleSnapTarget('edges')}
+                        >
+                          <span className="snap-menu-item-info">
+                            <svg
+                              className="snap-menu-icon"
+                              width="14"
+                              height="14"
+                              viewBox="0 0 14 14"
+                              fill="none"
+                              aria-hidden="true"
+                            >
+                              <path
+                                d="M2.5 11.5L11.5 2.5"
+                                stroke="currentColor"
+                                strokeWidth="1.5"
+                                strokeLinecap="round"
+                              />
+                              <circle cx="7" cy="7" r="2" fill="currentColor" />
+                            </svg>
+                            <span className="snap-menu-label">Edges</span>
+                          </span>
+                          <span
+                            className={`snap-switch ${
+                              snapSettings.targets.edges ? 'is-on' : ''
+                            }`}
+                            aria-hidden="true"
+                          >
+                            <span className="snap-switch-thumb" />
+                          </span>
+                        </button>
+                      </div>
+                    ) : null}
+                  </div>
                 ) : null}
               </div>
             ) : null}

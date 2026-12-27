@@ -339,4 +339,45 @@ describe('edgeSnap (magnetic corner/edge snap & auto-edge)', () => {
     expect(flatRegion.snapped).toBe(false);
     expect(flatRegion.kind).toBe('none');
   });
+
+  it('honors per-target snap filters for corners-only, edges-only, and all-off', () => {
+    const { rgba, objectRect } = createSyntheticDeskScene(520, 420);
+    const index = buildEdgeSnapIndex({ rgba, width: 520, height: 420 });
+
+    // Point near top-left corner along the top edge: normally pulls into the corner
+    const nearCornerOnEdge = { x: objectRect.x0 + 6, y: objectRect.y0 - 3 };
+    const both = snapImagePoint(index, nearCornerOnEdge, 14, { corners: true, edges: true });
+    expect(both.snapped).toBe(true);
+    expect(both.kind).toBe('corner');
+
+    // Disabling Corners lets the point glide and snap cleanly onto the Edge without pulling to the corner
+    const edgesOnly = snapImagePoint(index, nearCornerOnEdge, 14, { corners: false, edges: true });
+    expect(edgesOnly.snapped).toBe(true);
+    expect(edgesOnly.kind).toBe('edge');
+    expect(Math.abs(edgesOnly.point.y - objectRect.y0)).toBeLessThan(2.0);
+    expect(Math.abs(edgesOnly.point.x - nearCornerOnEdge.x)).toBeLessThan(2.0);
+
+    // Disabling Edges snaps only to Corners and ignores the middle of an edge
+    const midTopEdge = { x: 330, y: objectRect.y0 - 4 };
+    const cornersOnlyMid = snapImagePoint(index, midTopEdge, 14, { corners: true, edges: false });
+    expect(cornersOnlyMid.snapped).toBe(false);
+    expect(cornersOnlyMid.kind).toBe('none');
+    expect(cornersOnlyMid.point).toEqual(midTopEdge);
+
+    const cornersOnlyCorner = snapImagePoint(index, nearCornerOnEdge, 14, {
+      corners: true,
+      edges: false,
+    });
+    expect(cornersOnlyCorner.snapped).toBe(true);
+    expect(cornersOnlyCorner.kind).toBe('corner');
+    expect(
+      Math.hypot(cornersOnlyCorner.point.x - objectRect.x0, cornersOnlyCorner.point.y - objectRect.y0),
+    ).toBeLessThan(2.5);
+
+    // Disabling both disables snapping completely
+    const allOff = snapImagePoint(index, nearCornerOnEdge, 14, { corners: false, edges: false });
+    expect(allOff.snapped).toBe(false);
+    expect(allOff.kind).toBe('none');
+    expect(allOff.point).toEqual(nearCornerOnEdge);
+  });
 });
