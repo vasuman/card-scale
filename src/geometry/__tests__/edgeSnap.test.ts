@@ -292,4 +292,51 @@ describe('edgeSnap (magnetic corner/edge snap & auto-edge)', () => {
     expect(bottomEdge!.lengthPx).toBeGreaterThan(694);
     expect(bottomEdge!.lengthPx).toBeLessThan(706);
   });
+
+  it('captures moderate-contrast curved edge ridges down to 0.65 * edgeThresh without false snaps in flat regions', () => {
+    const w = 320;
+    const h = 240;
+    const rgba = new Uint8ClampedArray(w * h * 4);
+    for (let i = 0; i < w * h; i++) {
+      rgba[i * 4] = 200;
+      rgba[i * 4 + 1] = 196;
+      rgba[i * 4 + 2] = 190;
+      rgba[i * 4 + 3] = 255;
+    }
+
+    // High-contrast anchor box on the left sets a solid adaptive edgeThresh
+    for (let y = 40; y <= 180; y++) {
+      for (let x = 25; x <= 115; x++) {
+        const p = (y * w + x) * 4;
+        rgba[p] = 25;
+        rgba[p + 1] = 28;
+        rgba[p + 2] = 34;
+      }
+    }
+
+    // Moderate-contrast circle on the right (curved boundary hits the NMS ridge fallback path)
+    const cx = 225;
+    const cy = 120;
+    const rad = 44;
+    for (let y = 60; y <= 180; y++) {
+      for (let x = 165; x <= 285; x++) {
+        if (Math.hypot(x - cx, y - cy) <= rad) {
+          const p = (y * w + x) * 4;
+          rgba[p] = 168;
+          rgba[p + 1] = 164;
+          rgba[p + 2] = 158;
+        }
+      }
+    }
+
+    const index = buildEdgeSnapIndex({ rgba, width: w, height: h });
+    const nearRim = snapImagePoint(index, { x: cx + rad + 6, y: cy }, 12);
+    expect(nearRim.snapped).toBe(true);
+    expect(nearRim.kind).toBe('edge');
+    expect(Math.abs(nearRim.point.x - (cx + rad))).toBeLessThan(2.5);
+
+    const flatRegion = snapImagePoint(index, { x: cx, y: cy }, 12);
+    expect(flatRegion.snapped).toBe(false);
+    expect(flatRegion.kind).toBe('none');
+  });
 });

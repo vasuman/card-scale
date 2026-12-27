@@ -1,13 +1,13 @@
 import { snapImagePoint, type EdgeSnapIndex, type SnapResult } from '../geometry/edgeSnap';
 import type { Point } from '../geometry/types';
 
-export const SNAP_RADIUS_CSS_PX = 14;
-export const MAX_LOUPE_SNAP_RADIUS_IMG_PX = 9;
-export const MAX_LOUPE_CORNER_SNAP_RADIUS_IMG_PX = 10.5;
+export const SNAP_RADIUS_CSS_PX = 18;
+export const MAX_LOUPE_SNAP_RADIUS_IMG_PX = 12;
+export const MAX_LOUPE_CORNER_SNAP_RADIUS_IMG_PX = 14.5;
 export const SNAP_PREFERENCE_STORAGE_KEY = 'card-scale:snap-enabled';
 
 export type WorkspaceMode = 'card' | 'measure';
-export type MeasureTool = 'points' | 'edges' | 'height';
+export type MeasureTool = 'points' | 'edges';
 
 type StorageReader = Pick<Storage, 'getItem'>;
 type StorageWriter = Pick<Storage, 'setItem'>;
@@ -53,7 +53,7 @@ export function writeSnapPreference(enabled: boolean, storage?: StorageWriter | 
 }
 
 export function shouldShowSnapToggle(mode: WorkspaceMode, measureTool: MeasureTool): boolean {
-  return mode === 'measure' && (measureTool === 'points' || measureTool === 'height');
+  return mode === 'measure' && measureTool === 'points';
 }
 
 export function shouldApplySnap(snapEnabled: boolean, altKey: boolean): boolean {

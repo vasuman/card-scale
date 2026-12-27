@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
 import { warmupCardDetector } from '../ml/cardDetector';
-import { CameraModal, requestTiltSensorPermission } from './CameraModal';
 import { loadPhotoFromBlob, type LoadedPhoto } from './imageLoader';
 
 interface StartScreenProps {
@@ -22,7 +21,6 @@ function isMobileDevice(): boolean {
 export function StartScreen({ onPhotoLoaded }: StartScreenProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const captureInputRef = useRef<HTMLInputElement | null>(null);
-  const [cameraOpen, setCameraOpen] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -79,27 +77,9 @@ export function StartScreen({ onPhotoLoaded }: StartScreenProps) {
   }, []);
 
   const mobile = isMobileDevice();
-  const hasWebCamera =
-    typeof navigator !== 'undefined' &&
-    typeof navigator.mediaDevices?.getUserMedia === 'function';
 
-  const handleCaptureExperience = () => {
+  const handleTakePhoto = () => {
     setError(null);
-    if (!hasWebCamera) {
-      captureInputRef.current?.click();
-      return;
-    }
-    void requestTiltSensorPermission();
-    setCameraOpen(true);
-  };
-
-  const handleSystemCamera = () => {
-    setError(null);
-    captureInputRef.current?.click();
-  };
-
-  const handleFallbackNativeCamera = () => {
-    setCameraOpen(false);
     captureInputRef.current?.click();
   };
 
@@ -177,36 +157,24 @@ export function StartScreen({ onPhotoLoaded }: StartScreenProps) {
         <p className="start-subtitle">Place a card next to what you&apos;re measuring.</p>
 
         <div className="start-actions">
-          <button
-            type="button"
-            className="btn-primary btn-capture"
-            onClick={handleCaptureExperience}
-            disabled={loading}
-          >
-            <span className="btn-capture-title">Web Capture</span>
-            <span className="btn-capture-subtitle">Supports height</span>
-          </button>
-
-          <div className={`start-secondary-actions ${mobile ? 'is-two-col' : ''}`}>
-            {mobile ? (
-              <button
-                type="button"
-                className="btn-secondary btn-large"
-                onClick={handleSystemCamera}
-                disabled={loading}
-              >
-                System Camera
-              </button>
-            ) : null}
+          {mobile ? (
             <button
               type="button"
-              className="btn-secondary btn-large"
-              onClick={() => fileInputRef.current?.click()}
+              className="btn-primary btn-large"
+              onClick={handleTakePhoto}
               disabled={loading}
             >
-              {loading ? 'Opening…' : 'Upload Photo'}
+              Take Photo
             </button>
-          </div>
+          ) : null}
+          <button
+            type="button"
+            className={`${mobile ? 'btn-secondary' : 'btn-primary'} btn-large`}
+            onClick={() => fileInputRef.current?.click()}
+            disabled={loading}
+          >
+            {loading ? 'Opening…' : 'Upload Photo'}
+          </button>
         </div>
 
         {!mobile ? <p className="start-hint">Or drop / paste an image</p> : null}
@@ -241,17 +209,6 @@ export function StartScreen({ onPhotoLoaded }: StartScreenProps) {
           if (file) void handleBlob(file);
         }}
       />
-
-      {cameraOpen ? (
-        <CameraModal
-          onCapture={(photo) => {
-            setCameraOpen(false);
-            onPhotoLoaded(photo);
-          }}
-          onFallbackNativeCamera={handleFallbackNativeCamera}
-          onClose={() => setCameraOpen(false)}
-        />
-      ) : null}
     </main>
   );
 }

@@ -1,5 +1,4 @@
 import { extractLuma, registerRgbaForLuma } from '../geometry/refine';
-import type { CapturedGravity } from '../types';
 import { parseExifFromArrayBuffer, type PhotoExif } from '../utils/exif';
 
 export interface LoadedPhoto {
@@ -9,7 +8,6 @@ export interface LoadedPhoto {
   width: number;
   height: number;
   exif: PhotoExif | null;
-  capturedGravity?: CapturedGravity;
 }
 
 export interface PhotoCanvasMetadata {
@@ -102,7 +100,6 @@ function drawScaledToCanvas(
     width,
     height,
     exif,
-    capturedGravity: exif?.gravity,
   };
 }
 
@@ -141,13 +138,4 @@ export async function loadPhotoFromBlob(blob: Blob): Promise<LoadedPhoto> {
   } finally {
     URL.revokeObjectURL(url);
   }
-}
-
-export function loadPhotoFromVideo(video: HTMLVideoElement): LoadedPhoto {
-  const w = video.videoWidth;
-  const h = video.videoHeight;
-  if (!w || !h) {
-    throw new Error('Camera frame is not ready yet.');
-  }
-  return drawScaledToCanvas(video, w, h, null);
 }

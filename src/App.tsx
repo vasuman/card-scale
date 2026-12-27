@@ -13,11 +13,7 @@ export function App() {
 
   return (
     <>
-      <Workspace
-        photo={photo}
-        onResetPhoto={() => setPhoto(null)}
-        onReplacePhoto={setPhoto}
-      />
+      <Workspace photo={photo} onResetPhoto={() => setPhoto(null)} />
       <UltrawideHint photo={photo} />
     </>
   );

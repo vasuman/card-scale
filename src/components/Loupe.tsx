@@ -12,7 +12,6 @@ interface LoupeProps {
   label?: string | null;
   snapKind?: SnapKind;
   snapTangent?: Point | null;
-  guideRayDir?: Point | null;
 }
 
 const LOUPE_SIZE = 136;
@@ -27,7 +26,6 @@ export function Loupe({
   label,
   snapKind = 'none',
   snapTangent,
-  guideRayDir,
 }: LoupeProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
@@ -72,28 +70,6 @@ export function Loupe({
     const txPos = target.x;
     const tyPos = target.y;
     const offsetDist = Math.hypot(txPos - c, tyPos - c);
-
-    // Draw constrained vertical ray guide inside the loupe in Height mode
-    if (guideRayDir) {
-      const rLen = Math.hypot(guideRayDir.x, guideRayDir.y);
-      if (rLen > 1e-6) {
-        const rx = (guideRayDir.x / rLen) * (LOUPE_SIZE * 0.65);
-        const ry = (guideRayDir.y / rLen) * (LOUPE_SIZE * 0.65);
-        ctx.save();
-        ctx.setLineDash([4, 4]);
-        ctx.lineCap = 'round';
-        ctx.beginPath();
-        ctx.moveTo(txPos - rx, tyPos - ry);
-        ctx.lineTo(txPos + rx, tyPos + ry);
-        ctx.strokeStyle = 'rgba(0, 0, 0, 0.72)';
-        ctx.lineWidth = 3.2;
-        ctx.stroke();
-        ctx.strokeStyle = 'rgba(125, 211, 252, 0.95)';
-        ctx.lineWidth = 1.4;
-        ctx.stroke();
-        ctx.restore();
-      }
-    }
 
     // Highlight snapped edge axis passing through the snapped target point
     if (snapKind === 'edge' && snapTangent) {
@@ -197,7 +173,7 @@ export function Loupe({
     drawCrosshair('#ffffff', 1.4);
 
     ctx.restore();
-  }, [sourceCanvas, imagePoint, snappedPoint, snapKind, snapTangent, guideRayDir]);
+  }, [sourceCanvas, imagePoint, snappedPoint, snapKind, snapTangent]);
 
   const vw = typeof window !== 'undefined' ? window.innerWidth : 800;
   const vh = typeof window !== 'undefined' ? window.innerHeight : 600;
@@ -230,7 +206,6 @@ export function Loupe({
     <div
       className={`loupe ${snapKind !== 'none' ? `loupe-${snapKind}` : ''}`}
       data-snap={snapKind}
-      data-guide-ray={guideRayDir ? 'vertical' : undefined}
       data-image-x={imagePoint.x.toFixed(2)}
       data-image-y={imagePoint.y.toFixed(2)}
       data-snap-x={isSnapped && snappedPoint ? snappedPoint.x.toFixed(2) : undefined}
