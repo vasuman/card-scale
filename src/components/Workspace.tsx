@@ -123,6 +123,11 @@ type DragAction =
     };
 
 const AUTO_EDGE_RADIUS_CSS_PX = 28;
+const CANVAS_MONO_FONT = '"IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace';
+
+function getCanvasPillFont(fontSize: number): string {
+  return `600 ${fontSize}px ${CANVAS_MONO_FONT}`;
+}
 
 function clampPoint(p: Point, width: number, height: number): Point {
   return {
@@ -158,7 +163,7 @@ function drawPillLabel(
   highlighted: boolean,
 ) {
   ctx.save();
-  ctx.font = `600 ${fontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
+  ctx.font = getCanvasPillFont(fontSize);
   const metrics = ctx.measureText(text);
   const padX = fontSize * 0.65;
   const padY = fontSize * 0.36;
@@ -169,10 +174,16 @@ function drawPillLabel(
   const ry = y - h * 0.5;
 
   drawRoundedRect(ctx, rx, ry, w, h, h * 0.5);
-  ctx.fillStyle = highlighted ? '#ffffff' : 'rgba(17, 17, 17, 0.88)';
+  ctx.save();
+  ctx.shadowColor = 'rgba(0, 0, 0, 0.28)';
+  ctx.shadowBlur = Math.max(4, fontSize * 0.45);
+  ctx.shadowOffsetY = Math.max(1, fontSize * 0.1);
+  ctx.fillStyle = highlighted ? '#ffffff' : 'rgba(17, 17, 17, 0.9)';
   ctx.fill();
+  ctx.restore();
+
   ctx.lineWidth = Math.max(1, fontSize * 0.09);
-  ctx.strokeStyle = highlighted ? '#111111' : 'rgba(255, 255, 255, 0.25)';
+  ctx.strokeStyle = highlighted ? 'rgba(17, 17, 17, 0.88)' : 'rgba(255, 255, 255, 0.26)';
   ctx.stroke();
 
   ctx.fillStyle = highlighted ? '#111111' : '#ffffff';
@@ -254,7 +265,7 @@ function drawHeightMeasurement(
     const my = 0.5 * (sa.y + sb.y);
     const fullText = `↑ ${label}`;
     ctx.save();
-    ctx.font = `600 ${fontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
+    ctx.font = getCanvasPillFont(fontSize);
     const pillHalfW = ctx.measureText(fullText).width * 0.5 + fontSize * 0.65;
     ctx.restore();
     // Offset pill horizontally to the side of the vertical bar with clear breathing room
@@ -289,6 +300,7 @@ export function Workspace({ photo, onResetPhoto, onReplacePhoto }: WorkspaceProp
   const [resnapFeedback, setResnapFeedback] = useState<string | null>(null);
   const [heightNoticeCollapsed, setHeightNoticeCollapsed] = useState(false);
   const [tiltCameraOpen, setTiltCameraOpen] = useState(false);
+  const [fontReadyTick, setFontReadyTick] = useState(0);
   const resnapTimeoutRef = useRef<number | null>(null);
 
   const hasWebCamera =
@@ -371,6 +383,25 @@ export function Workspace({ photo, onResetPhoto, onReplacePhoto }: WorkspaceProp
     },
     [photo.width, photo.height],
   );
+
+  // Redraw stage canvas once self-hosted fonts finish loading so pills never stick on fallback.
+  useEffect(() => {
+    if (typeof document === 'undefined' || !('fonts' in document)) return;
+    let cancelled = false;
+    const bump = () => {
+      if (!cancelled) setFontReadyTick((v) => v + 1);
+    };
+    void Promise.allSettled([
+      document.fonts.ready,
+      document.fonts.load('500 13px "IBM Plex Mono"'),
+      document.fonts.load('600 13px "IBM Plex Mono"'),
+    ]).then(bump);
+    document.fonts.addEventListener?.('loadingdone', bump);
+    return () => {
+      cancelled = true;
+      document.fonts.removeEventListener?.('loadingdone', bump);
+    };
+  }, []);
 
   // Observe stage container size.
   useEffect(() => {
@@ -728,6 +759,7 @@ export function Workspace({ photo, onResetPhoto, onReplacePhoto }: WorkspaceProp
 
   // Render full stage canvas (photo + card quad + edge hints + measurement overlays).
   useEffect(() => {
+    void fontReadyTick;
     const canvas = canvasRef.current;
     if (!canvas || stageSize.width <= 0 || stageSize.height <= 0) return;
 
@@ -1134,6 +1166,7 @@ export function Workspace({ photo, onResetPhoto, onReplacePhoto }: WorkspaceProp
     calibration,
     heightCalibration,
     toScreen,
+    fontReadyTick,
   ]);
 
   const getLocalPoint = (e: React.PointerEvent<HTMLCanvasElement>): Point => {
@@ -1938,19 +1971,12 @@ export function Workspace({ photo, onResetPhoto, onReplacePhoto }: WorkspaceProp
                 type="button"
                 className={`height-info-btn is-${heightNoticeSeverity}`}
                 data-severity={heightNoticeSeverity}
-                aria-label="Show height notices"
+                aria-label="Show height accuracy notices"
                 aria-expanded={false}
                 onClick={() => setHeightNoticeCollapsed(false)}
               >
-                <svg width="18" height="18" viewBox="0 0 18 18" fill="none" aria-hidden="true">
-                  <circle cx="9" cy="5.25" r="1.2" fill="currentColor" />
-                  <path
-                    d="M9 8.2V13.2"
-                    stroke="currentColor"
-                    strokeWidth="2"
-                    strokeLinecap="round"
-                  />
-                </svg>
+                <span className="height-info-dot" aria-hidden="true" />
+                <span className="height-info-label">Accuracy</span>
               </button>
             ) : (
               <div

@@ -1,8 +1,8 @@
 .ultrawide-hint-wrap {
   position: fixed;
   left: 12px;
-  right: 58px;
-  bottom: calc(max(12px, env(safe-area-inset-bottom)) + 74px);
+  right: 62px;
+  bottom: calc(max(12px, env(safe-area-inset-bottom)) + 108px);
   display: flex;
   justify-content: center;
   pointer-events: none;
@@ -18,12 +18,13 @@
   padding: 6px 10px 6px 12px;
   border-radius: 999px;
   background: var(--surface-elevated);
-  border: 1px solid var(--border-strong);
+  border: 1px solid var(--border-overlay);
   box-shadow: var(--shadow-sm);
   font-size: 12px;
   line-height: 1.3;
-  color: var(--ink-muted);
+  color: var(--ink);
   backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
 }
 
 .ultrawide-hint-dismiss {
