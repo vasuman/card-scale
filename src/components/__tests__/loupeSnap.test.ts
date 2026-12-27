@@ -1,16 +1,24 @@
 import { describe, expect, it } from 'vitest';
 import { buildEdgeSnapIndex } from '../../geometry/edgeSnap';
 import {
+  DEFAULT_SNAP_SETTINGS,
   getLoupeSnapRadiusPx,
   getLoupeTargetCanvasPoint,
+  getSnapPillState,
+  isSnapActive,
   MAX_LOUPE_CORNER_SNAP_RADIUS_IMG_PX,
   MAX_LOUPE_SNAP_RADIUS_IMG_PX,
   readSnapPreference,
+  readSnapSettings,
   resolveLoupeSnap,
   shouldApplySnap,
   shouldShowSnapToggle,
   SNAP_PREFERENCE_STORAGE_KEY,
+  SNAP_SETTINGS_STORAGE_KEY,
+  toggleSnapMaster,
+  toggleSnapTarget,
   writeSnapPreference,
+  writeSnapSettings,
 } from '../loupeSnap';
 
 function createSharpRectIndex(width = 400, height = 300) {
@@ -205,6 +213,141 @@ describe('loupeSnap', () => {
 
       const centered = getLoupeTargetCanvasPoint({ x: 100, y: 200 }, null, 136, 3.5);
       expect(centered).toEqual({ x: 68, y: 68 });
+    });
+  });
+
+  describe('per-target snap filtering, master toggling, and settings persistence', () => {
+    it('filters resolveLoupeSnap by snapTargets (edges-only, corners-only, all-off)', () => {
+      const { index, rect, width, height } = createSharpRectIndex();
+      const nearCornerOnEdge = { x: rect.x0 + 6, y: rect.y0 - 3 };
+      const midTopEdge = { x: 210, y: rect.y0 - 4 };
+
+      const edgesOnly = resolveLoupeSnap(index, nearCornerOnEdge, {
+        snapEnabled: true,
+        snapTargets: { corners: false, edges: true },
+        altKey: false,
+        viewScale: 0.4,
+        imageWidth: width,
+        imageHeight: height,
+      });
+      expect(edgesOnly.snapped).toBe(true);
+      expect(edgesOnly.kind).toBe('edge');
+      expect(Math.abs(edgesOnly.point.x - nearCornerOnEdge.x)).toBeLessThan(2);
+
+      const cornersOnlyMid = resolveLoupeSnap(index, midTopEdge, {
+        snapEnabled: true,
+        snapTargets: { corners: true, edges: false },
+        altKey: false,
+        viewScale: 0.4,
+        imageWidth: width,
+        imageHeight: height,
+      });
+      expect(cornersOnlyMid.snapped).toBe(false);
+      expect(cornersOnlyMid.kind).toBe('none');
+
+      const cornersOnlyCorner = resolveLoupeSnap(index, nearCornerOnEdge, {
+        snapEnabled: true,
+        snapTargets: { corners: true, edges: false },
+        altKey: false,
+        viewScale: 0.4,
+        imageWidth: width,
+        imageHeight: height,
+      });
+      expect(cornersOnlyCorner.snapped).toBe(true);
+      expect(cornersOnlyCorner.kind).toBe('corner');
+
+      const allTargetsOff = resolveLoupeSnap(index, nearCornerOnEdge, {
+        snapEnabled: true,
+        snapTargets: { corners: false, edges: false },
+        altKey: false,
+        viewScale: 0.4,
+        imageWidth: width,
+        imageHeight: height,
+      });
+      expect(allTargetsOff.snapped).toBe(false);
+      expect(allTargetsOff.kind).toBe('none');
+    });
+
+    it('preserves chosen subset across master off/on and reflects pill state accurately', () => {
+      const start = {
+        enabled: DEFAULT_SNAP_SETTINGS.enabled,
+        targets: { ...DEFAULT_SNAP_SETTINGS.targets },
+      };
+      expect(getSnapPillState(start)).toMatchObject({
+        active: true,
+        partial: false,
+        label: 'Snap on',
+      });
+
+      const edgesOnly = toggleSnapTarget(start, 'corners');
+      expect(edgesOnly).toEqual({ enabled: true, targets: { corners: false, edges: true } });
+      expect(getSnapPillState(edgesOnly)).toMatchObject({
+        active: true,
+        partial: true,
+        label: 'Edges',
+      });
+
+      // Turning master off preserves the Edges-only subset
+      const masterOff = toggleSnapMaster(edgesOnly);
+      expect(masterOff).toEqual({ enabled: false, targets: { corners: false, edges: true } });
+      expect(isSnapActive(masterOff)).toBe(false);
+      expect(getSnapPillState(masterOff)).toMatchObject({
+        active: false,
+        partial: false,
+        label: 'Snap off',
+      });
+
+      // Turning master back on restores Edges-only without resetting to both
+      const masterRestored = toggleSnapMaster(masterOff);
+      expect(masterRestored).toEqual({ enabled: true, targets: { corners: false, edges: true } });
+      expect(getSnapPillState(masterRestored).label).toBe('Edges');
+
+      // Turning off the last remaining target disables snap; toggling master back on re-enables both
+      const noneOn = toggleSnapTarget(masterRestored, 'edges');
+      expect(noneOn).toEqual({ enabled: false, targets: { corners: false, edges: false } });
+      expect(isSnapActive(noneOn)).toBe(false);
+
+      const reEnabledAll = toggleSnapMaster(noneOn);
+      expect(reEnabledAll).toEqual({ enabled: true, targets: { corners: true, edges: true } });
+
+      // Turning on a single target from master-off activates snapping for that target
+      const cornersOnly = toggleSnapTarget(noneOn, 'corners');
+      expect(cornersOnly).toEqual({ enabled: true, targets: { corners: true, edges: false } });
+      expect(getSnapPillState(cornersOnly)).toMatchObject({
+        active: true,
+        partial: true,
+        label: 'Corners',
+      });
+    });
+
+    it('persists snap settings in localStorage and migrates legacy boolean preference', () => {
+      const backing = new Map<string, string>();
+      const storage = {
+        getItem: (key: string) => backing.get(key) ?? null,
+        setItem: (key: string, val: string) => {
+          backing.set(key, val);
+        },
+      };
+
+      // Legacy false boolean migrates cleanly to enabled: false with default targets
+      backing.set(SNAP_PREFERENCE_STORAGE_KEY, 'false');
+      expect(readSnapSettings(storage)).toEqual({
+        enabled: false,
+        targets: { corners: true, edges: true },
+      });
+
+      const custom = { enabled: true, targets: { corners: false, edges: true } };
+      writeSnapSettings(custom, storage);
+      expect(backing.get(SNAP_SETTINGS_STORAGE_KEY)).toBe(JSON.stringify(custom));
+      expect(backing.get(SNAP_PREFERENCE_STORAGE_KEY)).toBe('true');
+      expect(readSnapSettings(storage)).toEqual(custom);
+
+      // Malformed JSON falls back cleanly to default settings
+      backing.set(SNAP_SETTINGS_STORAGE_KEY, '{not-valid-json');
+      expect(readSnapSettings(storage)).toEqual({
+        enabled: true,
+        targets: { corners: true, edges: true },
+      });
     });
   });
 });
