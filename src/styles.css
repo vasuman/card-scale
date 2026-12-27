@@ -473,36 +473,63 @@ button:disabled {
 .snap-pill {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 7px;
   height: 33px;
   padding: 0 12px;
   border-radius: 999px;
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-strong);
   background: var(--surface-elevated);
   box-shadow: var(--shadow-sm);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: 600;
   color: var(--ink-muted);
   backdrop-filter: blur(8px);
   transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.snap-pill:hover {
+  color: var(--ink);
+  border-color: var(--ink-muted);
+}
+
+.snap-pill.is-off {
+  border-style: dashed;
 }
 
 .snap-pill.active {
   background: var(--btn-primary-bg);
   color: var(--ink-inverse);
   border-color: var(--btn-primary-bg);
+  border-style: solid;
+}
+
+.snap-pill.active:hover {
+  background: var(--btn-primary-bg-hover);
+  color: var(--ink-inverse);
+  border-color: var(--btn-primary-bg-hover);
 }
 
 .snap-dot {
-  width: 6px;
-  height: 6px;
+  width: 7px;
+  height: 7px;
   border-radius: 50%;
-  background: currentColor;
-  opacity: 0.45;
+  background: transparent;
+  border: 1.5px solid currentColor;
+  opacity: 0.7;
+  transition: background-color 120ms ease, border-color 120ms ease, opacity 120ms ease;
 }
 
 .snap-pill.active .snap-dot {
+  background: #22c55e;
+  border-color: #22c55e;
   opacity: 1;
+}
+
+@media (prefers-color-scheme: dark) {
+  .snap-pill.active .snap-dot {
+    background: #16a34a;
+    border-color: #16a34a;
+  }
 }
 
 .status-pill {
@@ -695,6 +722,13 @@ button:disabled {
     var(--shadow-md);
   pointer-events: none;
   background: #141414;
+}
+
+.loupe.loupe-edge {
+  box-shadow:
+    0 0 0 1px rgba(0, 0, 0, 0.72),
+    0 0 0 3px rgba(255, 255, 255, 0.85),
+    var(--shadow-md);
 }
 
 .loupe.loupe-corner {
