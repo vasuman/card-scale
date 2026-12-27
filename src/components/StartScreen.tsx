@@ -34,7 +34,7 @@ export function StartScreen({ onPhotoLoaded }: StartScreenProps) {
       const photo = await loadPhotoFromBlob(blob);
       onPhotoLoaded(photo);
     } catch {
-      setError('Could not read that image. Try a JPEG, PNG, or WebP photo.');
+      setError("Couldn't read image.");
       setLoading(false);
     }
   };
@@ -174,45 +174,46 @@ export function StartScreen({ onPhotoLoaded }: StartScreenProps) {
         </div>
 
         <h1 className="start-title">Card Scale</h1>
-        <p className="start-subtitle">
-          Take or choose a photo with any standard credit or ID card to measure objects next to it.
-        </p>
+        <p className="start-subtitle">Place a card next to what you&apos;re measuring.</p>
 
         <div className="start-actions">
           <button
             type="button"
-            className="btn-primary btn-large"
+            className="btn-primary btn-capture"
             onClick={handleCaptureExperience}
             disabled={loading}
           >
-            Capture Experience
+            <span className="btn-capture-title">Web Capture</span>
+            <span className="btn-capture-subtitle">Supports height</span>
           </button>
-          <button
-            type="button"
-            className="btn-secondary btn-large"
-            onClick={() => fileInputRef.current?.click()}
-            disabled={loading}
-          >
-            {loading ? 'Opening photo…' : 'Upload Photo'}
-          </button>
+
+          <div className={`start-secondary-actions ${mobile ? 'is-two-col' : ''}`}>
+            {mobile ? (
+              <button
+                type="button"
+                className="btn-secondary btn-large"
+                onClick={handleSystemCamera}
+                disabled={loading}
+              >
+                System Camera
+              </button>
+            ) : null}
+            <button
+              type="button"
+              className="btn-secondary btn-large"
+              onClick={() => fileInputRef.current?.click()}
+              disabled={loading}
+            >
+              {loading ? 'Opening…' : 'Upload Photo'}
+            </button>
+          </div>
         </div>
 
-        {mobile ? (
-          <button
-            type="button"
-            className="start-web-camera-link"
-            onClick={handleSystemCamera}
-            disabled={loading}
-          >
-            System camera
-          </button>
-        ) : null}
-
-        <p className="start-hint">You can also drop an image here or paste from your clipboard.</p>
+        {!mobile ? <p className="start-hint">Or drop / paste an image</p> : null}
         {error ? <p className="start-error">{error}</p> : null}
       </div>
 
-      <p className="privacy-line">Runs privately in your browser — photos never leave your device.</p>
+      <p className="privacy-line">Private · runs on-device</p>
 
       <input
         ref={fileInputRef}

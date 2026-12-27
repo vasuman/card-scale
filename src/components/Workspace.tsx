@@ -287,7 +287,7 @@ export function Workspace({ photo, onResetPhoto, onReplacePhoto }: WorkspaceProp
   const [snapEnabled, setSnapEnabled] = useState<boolean>(() => readSnapPreference());
   const [unit, setUnit] = useState<Unit>('cm');
   const [resnapFeedback, setResnapFeedback] = useState<string | null>(null);
-  const [heightNoticeDismissed, setHeightNoticeDismissed] = useState(false);
+  const [heightNoticeCollapsed, setHeightNoticeCollapsed] = useState(false);
   const [tiltCameraOpen, setTiltCameraOpen] = useState(false);
   const resnapTimeoutRef = useRef<number | null>(null);
 
@@ -409,7 +409,7 @@ export function Workspace({ photo, onResetPhoto, onReplacePhoto }: WorkspaceProp
     setPreviewEdge(null);
     setLoupe(null);
     setResnapFeedback(null);
-    setHeightNoticeDismissed(false);
+    setHeightNoticeCollapsed(false);
     setTiltCameraOpen(false);
 
     detectCardInCanvas(photo.canvas, photo.luma, undefined, {
@@ -715,7 +715,7 @@ export function Workspace({ photo, onResetPhoto, onReplacePhoto }: WorkspaceProp
     if (res.snappedEdges > 0) {
       setResnapFeedback('Edges aligned');
     } else {
-      setResnapFeedback('No clearer edges nearby');
+      setResnapFeedback('No clearer edges');
     }
     if (resnapTimeoutRef.current !== null) {
       window.clearTimeout(resnapTimeoutRef.current);
@@ -1533,7 +1533,7 @@ export function Workspace({ photo, onResetPhoto, onReplacePhoto }: WorkspaceProp
     if (drag.type === 'place-p1') {
       if (measureTool === 'height' && heightCalibration) {
         if (!backprojectPointToCardPlane(heightCalibration, drag.currentPoint)) {
-          setResnapFeedback("Place the base on the card's surface");
+          setResnapFeedback('Place base on surface');
           if (resnapTimeoutRef.current !== null) {
             window.clearTimeout(resnapTimeoutRef.current);
           }
@@ -1677,25 +1677,29 @@ export function Workspace({ photo, onResetPhoto, onReplacePhoto }: WorkspaceProp
       : resnapFeedback
         ? resnapFeedback
         : measureTool === 'edges'
-          ? 'Tap any straight edge to measure'
+          ? 'Tap an edge'
           : measureTool === 'height'
             ? draftStart
-              ? 'Drag straight up along the guide to the top'
-              : 'Place the base where the object rests'
+              ? 'Drag up to top'
+              : 'Place base'
             : draftStart
-              ? 'Press and drag to place the second point'
-              : 'Press and drag to aim the first point';
+              ? 'Place second point'
+              : 'Place first point';
 
   const heightNotices = useMemo(() => {
     if (mode !== 'measure' || measureTool !== 'height' || !heightCalibration) return [];
-    const items: Array<{ id: string; tone: 'warn' | 'info'; text: string; showCaptureCta?: boolean }> =
-      [];
+    const items: Array<{
+      id: string;
+      tone: 'severe' | 'warn' | 'info';
+      text: string;
+      showCaptureCta?: boolean;
+    }> = [];
 
     if (heightCalibration.nearTopDown) {
       items.push({
         id: 'top-down',
-        tone: 'warn',
-        text: 'Camera angle is too overhead for vertical height — shoot from a lower side angle (20°–50°).',
+        tone: 'severe',
+        text: 'Too overhead · shoot from a lower angle',
       });
     }
 
@@ -1703,7 +1707,7 @@ export function Workspace({ photo, onResetPhoto, onReplacePhoto }: WorkspaceProp
       items.push({
         id: 'no-tilt',
         tone: 'warn',
-        text: 'Height is estimated from card perspective alone without phone tilt data. Capture Experience gives much higher accuracy.',
+        text: 'No tilt data · lower accuracy',
         showCaptureCta: hasWebCamera && Boolean(onReplacePhoto),
       });
     }
@@ -1714,8 +1718,8 @@ export function Workspace({ photo, onResetPhoto, onReplacePhoto }: WorkspaceProp
     if (heightCalibration.missingExifFocal && isUploadedPhoto) {
       items.push({
         id: 'missing-lens',
-        tone: 'info',
-        text: 'Lens details are missing (common with cropped or messaging-app photos), so height may be less accurate.',
+        tone: 'warn',
+        text: 'No lens info · lower accuracy',
       });
     }
 
@@ -1723,12 +1727,23 @@ export function Workspace({ photo, onResetPhoto, onReplacePhoto }: WorkspaceProp
       items.push({
         id: 'slanted-surface',
         tone: 'info',
-        text: "The card surface isn't level, so height follows the card's tilt.",
+        text: 'Surface tilted · using card angle',
       });
     }
 
     return items;
   }, [mode, measureTool, heightCalibration, hasWebCamera, onReplacePhoto]);
+
+  const heightNoticeSeverity: 'severe' | 'warn' | null = useMemo(() => {
+    if (heightNotices.length === 0 || !heightCalibration) return null;
+    if (
+      heightCalibration.nearTopDown ||
+      (!heightCalibration.hasGravitySensor && heightCalibration.missingExifFocal)
+    ) {
+      return 'severe';
+    }
+    return 'warn';
+  }, [heightNotices, heightCalibration]);
 
   const detectingCopy =
     detection.phase === 'loading' || detection.phase === 'detecting'
@@ -1913,9 +1928,37 @@ export function Workspace({ photo, onResetPhoto, onReplacePhoto }: WorkspaceProp
                 ) : null}
               </div>
             ) : null}
+          </div>
+        ) : null}
 
-            {heightNotices.length > 0 && !heightNoticeDismissed ? (
-              <div className="height-notice-card" role="note" aria-label="Height accuracy notices">
+        {!detecting && heightNotices.length > 0 && heightNoticeSeverity ? (
+          <div className="height-notice-dock">
+            {heightNoticeCollapsed ? (
+              <button
+                type="button"
+                className={`height-info-btn is-${heightNoticeSeverity}`}
+                data-severity={heightNoticeSeverity}
+                aria-label="Show height notices"
+                aria-expanded={false}
+                onClick={() => setHeightNoticeCollapsed(false)}
+              >
+                <svg width="18" height="18" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+                  <circle cx="9" cy="5.25" r="1.2" fill="currentColor" />
+                  <path
+                    d="M9 8.2V13.2"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                  />
+                </svg>
+              </button>
+            ) : (
+              <div
+                className={`height-notice-card is-${heightNoticeSeverity}`}
+                data-severity={heightNoticeSeverity}
+                role="note"
+                aria-label="Height accuracy notices"
+              >
                 <div className="height-notice-list">
                   {heightNotices.map((notice) => (
                     <div
@@ -1935,7 +1978,7 @@ export function Workspace({ photo, onResetPhoto, onReplacePhoto }: WorkspaceProp
                               setTiltCameraOpen(true);
                             }}
                           >
-                            Retake with Capture Experience
+                            Use Web Capture
                           </button>
                         ) : null}
                       </div>
@@ -1945,13 +1988,14 @@ export function Workspace({ photo, onResetPhoto, onReplacePhoto }: WorkspaceProp
                 <button
                   type="button"
                   className="height-notice-dismiss"
-                  aria-label="Dismiss height notices"
-                  onClick={() => setHeightNoticeDismissed(true)}
+                  aria-label="Collapse height notices"
+                  aria-expanded={true}
+                  onClick={() => setHeightNoticeCollapsed(true)}
                 >
                   ×
                 </button>
               </div>
-            ) : null}
+            )}
           </div>
         ) : null}
 
@@ -2004,7 +2048,7 @@ export function Workspace({ photo, onResetPhoto, onReplacePhoto }: WorkspaceProp
       {mode === 'card' ? (
         <div className="bottom-bar">
           {detecting ? (
-            <p className="bottom-bar-hint">Looking for your reference card…</p>
+            <p className="bottom-bar-hint">Finding card…</p>
           ) : (
             <>
               <button
@@ -2013,7 +2057,7 @@ export function Workspace({ photo, onResetPhoto, onReplacePhoto }: WorkspaceProp
                 onClick={handleResnap}
                 disabled={!quad}
               >
-                Re-snap edges
+                Re-snap
               </button>
               <button
                 type="button"
@@ -2024,7 +2068,7 @@ export function Workspace({ photo, onResetPhoto, onReplacePhoto }: WorkspaceProp
                 }}
                 disabled={!calibration}
               >
-                Start measuring
+                Measure
               </button>
             </>
           )}
@@ -2037,8 +2081,8 @@ export function Workspace({ photo, onResetPhoto, onReplacePhoto }: WorkspaceProp
           unit={unit}
           emptyHint={
             measureTool === 'height'
-              ? 'Place base, then drag up to measure height'
-              : 'Tap two points to measure'
+              ? 'Place base, drag to top'
+              : 'Tap two points'
           }
           onSelect={(id) => setSelectedId(id)}
           onDelete={(id) => {

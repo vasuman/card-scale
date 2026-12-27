@@ -20,7 +20,7 @@ export function UltrawideHint({ photo }: UltrawideHintProps) {
   return (
     <div className="ultrawide-hint-wrap">
       <div className="ultrawide-hint-pill" role="note">
-        <span>Ultrawide lens detected — try the main 1× camera for tighter accuracy</span>
+        <span>Ultrawide lens · use 1× for best accuracy</span>
         <button
           type="button"
           className="ultrawide-hint-dismiss"

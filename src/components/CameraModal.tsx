@@ -161,7 +161,7 @@ export function CameraModal({
         if (onFallbackNativeCamera) {
           onFallbackNativeCamera();
         } else if (active) {
-          setError('Camera access unavailable.');
+          setError('Camera unavailable');
         }
         return;
       }
@@ -194,7 +194,7 @@ export function CameraModal({
         }
       } catch {
         if (active) {
-          setError('Camera access unavailable.');
+          setError('Camera unavailable');
         }
       }
     }
@@ -297,12 +297,12 @@ export function CameraModal({
       const gravity = smoothedGravityRef.current;
       onCapture(gravity ? { ...photo, capturedGravity: gravity } : photo);
     } catch {
-      setError('Could not capture frame.');
+      setError("Couldn't capture frame");
     }
   };
 
   return (
-    <div className="camera-modal" role="dialog" aria-modal="true" aria-label="Camera">
+    <div className="camera-modal" role="dialog" aria-modal="true" aria-label="Web Capture">
       <div className="camera-top-bar">
         <button type="button" className="btn-ghost-dark" onClick={onClose}>
           Cancel
@@ -311,7 +311,7 @@ export function CameraModal({
         <div className="camera-status-group">
           {tiltPermission === 'needed' ? (
             <button type="button" className="camera-tilt-btn" onClick={() => void handleEnableTilt()}>
-              Enable tilt sensor
+              Enable tilt
             </button>
           ) : liveTilt ? (
             <span
@@ -326,17 +326,17 @@ export function CameraModal({
                 aria-hidden="true"
               />
               {liveTilt.elevationDeg > 65
-                ? `Steep angle · ${liveTilt.elevationDeg}°`
-                : `Tilt ready · ${Math.max(0, liveTilt.elevationDeg)}°`}
+                ? `Steep · ${liveTilt.elevationDeg}°`
+                : `Tilt · ${Math.max(0, liveTilt.elevationDeg)}°`}
             </span>
           ) : (
-            <span className="camera-hint">Keep card and object in frame</span>
+            <span className="camera-hint">Frame card &amp; object</span>
           )}
         </div>
 
         {onFallbackNativeCamera ? (
           <button type="button" className="btn-ghost-dark" onClick={onFallbackNativeCamera}>
-            System camera
+            System Camera
           </button>
         ) : (
           <span className="camera-bar-spacer" aria-hidden="true" />
@@ -349,7 +349,7 @@ export function CameraModal({
             <p>{error}</p>
             {onFallbackNativeCamera ? (
               <button type="button" className="btn-primary-light" onClick={onFallbackNativeCamera}>
-                Open system camera
+                System Camera
               </button>
             ) : null}
           </div>

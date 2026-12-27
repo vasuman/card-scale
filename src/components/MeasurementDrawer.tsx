@@ -18,7 +18,7 @@ export function MeasurementDrawer({
   distancesMm,
   selectedId,
   unit,
-  emptyHint = 'Tap two points to measure',
+  emptyHint = 'Tap two points',
   onSelect,
   onDelete,
   onClearAll,
@@ -75,7 +75,7 @@ export function MeasurementDrawer({
           onClick={onSaveImage}
           title="Save annotated PNG"
         >
-          Save image
+          Save
         </button>
       </div>
 
