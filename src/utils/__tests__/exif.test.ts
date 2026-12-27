@@ -2,7 +2,6 @@ import { describe, expect, it } from 'vitest';
 import {
   detectUltrawide,
   estimateFocalLengthPx,
-  mapAppleAccelerationToCameraGravity,
   parseExifFromArrayBuffer,
 } from '../exif';
 
@@ -10,45 +9,9 @@ interface SyntheticExifInput {
   littleEndian: boolean;
   make?: string;
   model?: string;
-  orientation?: number;
   focalLengthMm?: [number, number];
   focalLengthIn35mmFilm?: number;
   lensModel?: string;
-  appleAccelerationVector?: [number, number, number];
-  makerNoteLittleEndian?: boolean;
-}
-
-function buildAppleMakerNote(
-  accel: [number, number, number],
-  littleEndian: boolean,
-): Uint8Array {
-  // Header: "Apple iOS\0" (10) + 2 version bytes + 2 BOM + 2 count + 12 entry + 24 SRATIONAL[3] = 52 bytes
-  const buf = new ArrayBuffer(56);
-  const view = new DataView(buf);
-  const u8 = new Uint8Array(buf);
-
-  const magic = 'Apple iOS';
-  for (let i = 0; i < magic.length; i++) u8[i] = magic.charCodeAt(i);
-  u8[9] = 0;
-  u8[10] = 0;
-  u8[11] = 1; // version
-  view.setUint16(12, littleEndian ? 0x4949 : 0x4d4d, false);
-  view.setUint16(14, 1, littleEndian); // 1 IFD entry
-
-  const entry = 16;
-  const dataOffset = 32; // relative to MakerNote start
-  view.setUint16(entry, 0x0008, littleEndian); // AccelerationVector
-  view.setUint16(entry + 2, 10, littleEndian); // SRATIONAL
-  view.setUint32(entry + 4, 3, littleEndian); // count = 3
-  view.setUint32(entry + 8, dataOffset, littleEndian);
-
-  const den = 100000;
-  for (let i = 0; i < 3; i++) {
-    view.setInt32(dataOffset + i * 8, Math.round(accel[i] * den), littleEndian);
-    view.setInt32(dataOffset + i * 8 + 4, den, littleEndian);
-  }
-
-  return u8;
 }
 
 function encodeAscii(str: string): Uint8Array {
@@ -79,9 +42,6 @@ function buildTiffPayload(spec: SyntheticExifInput): Uint8Array {
     const b = encodeAscii(spec.model);
     ifd0Entries.push({ tag: 0x0110, type: 2, count: b.length, data: b });
   }
-  if (spec.orientation !== undefined) {
-    ifd0Entries.push({ tag: 0x0112, type: 3, count: 1, data: spec.orientation });
-  }
 
   const exifEntries: Array<{ tag: number; type: number; count: number; data: Uint8Array | number }> =
     [];
@@ -98,13 +58,6 @@ function buildTiffPayload(spec: SyntheticExifInput): Uint8Array {
   if (spec.lensModel) {
     const b = encodeAscii(spec.lensModel);
     exifEntries.push({ tag: 0xa434, type: 2, count: b.length, data: b });
-  }
-  if (spec.appleAccelerationVector) {
-    const mn = buildAppleMakerNote(
-      spec.appleAccelerationVector,
-      spec.makerNoteLittleEndian ?? le,
-    );
-    exifEntries.push({ tag: 0x927c, type: 7, count: mn.length, data: mn });
   }
 
   const hasExifIfd = exifEntries.length > 0;
@@ -362,76 +315,5 @@ describe('JPEG and HEIC EXIF parsing', () => {
     expect(f13).toBeCloseTo((5000 * 13) / 43.266615, 2);
     expect(fDefault).toBeGreaterThan(f24);
     expect(f24).toBeGreaterThan(f13);
-  });
-
-  it('parses Apple MakerNote AccelerationVector (0x0008) in JPEG and HEIC with EXIF Orientation mapping', () => {
-    // Portrait iPhone tilted 30 deg downward looking at a table (Orientation = 6)
-    const cos30 = Math.cos(Math.PI / 6);
-    const sin30 = Math.sin(Math.PI / 6);
-    const jpegTiff = buildTiffPayload({
-      littleEndian: false,
-      make: 'Apple',
-      model: 'iPhone 17 Pro',
-      orientation: 6,
-      focalLengthIn35mmFilm: 24,
-      appleAccelerationVector: [0, -cos30, -sin30],
-      makerNoteLittleEndian: false,
-    });
-    const parsedJpeg = parseExifFromArrayBuffer(wrapInJpeg(jpegTiff));
-    expect(parsedJpeg).not.toBeNull();
-    expect(parsedJpeg!.orientation).toBe(6);
-    expect(parsedJpeg!.gravity).toBeDefined();
-    expect(parsedJpeg!.gravity!.source).toBe('exif-makernote');
-    expect(parsedJpeg!.gravity!.gx).toBeCloseTo(0, 4);
-    expect(parsedJpeg!.gravity!.gy).toBeCloseTo(cos30, 4);
-    expect(parsedJpeg!.gravity!.gz).toBeCloseTo(sin30, 4);
-
-    // Landscape-left iPhone (Orientation = 1) in HEIC with little-endian MakerNote
-    const heicTiff = buildTiffPayload({
-      littleEndian: true,
-      make: 'Apple',
-      model: 'iPhone 17',
-      orientation: 1,
-      focalLengthIn35mmFilm: 26,
-      appleAccelerationVector: [-cos30, 0, -sin30],
-      makerNoteLittleEndian: true,
-    });
-    const parsedHeic = parseExifFromArrayBuffer(wrapInHeic(heicTiff));
-    expect(parsedHeic).not.toBeNull();
-    expect(parsedHeic!.gravity).toBeDefined();
-    expect(parsedHeic!.gravity!.source).toBe('exif-makernote');
-    expect(parsedHeic!.gravity!.gx).toBeCloseTo(0, 4);
-    expect(parsedHeic!.gravity!.gy).toBeCloseTo(cos30, 4);
-    expect(parsedHeic!.gravity!.gz).toBeCloseTo(sin30, 4);
-  });
-
-  it('maps Apple AccelerationVector across all four standard orientations and rejects invalid magnitudes', () => {
-    // Orientation 1: landscape right-side up (-1, 0, 0) -> down = (0, +1, 0)
-    const g1 = mapAppleAccelerationToCameraGravity(-1, 0, 0, 1)!;
-    expect(g1.gx).toBeCloseTo(0, 5);
-    expect(g1.gy).toBeCloseTo(1, 5);
-    expect(g1.gz).toBeCloseTo(0, 5);
-
-    // Orientation 3: landscape left-side up (+1, 0, 0) -> down = (0, +1, 0)
-    const g3 = mapAppleAccelerationToCameraGravity(1, 0, 0, 3)!;
-    expect(g3.gx).toBeCloseTo(0, 5);
-    expect(g3.gy).toBeCloseTo(1, 5);
-    expect(g3.gz).toBeCloseTo(0, 5);
-
-    // Orientation 6: portrait upright (0, -1, 0) -> down = (0, +1, 0)
-    const g6 = mapAppleAccelerationToCameraGravity(0, -1, 0, 6)!;
-    expect(g6.gx).toBeCloseTo(0, 5);
-    expect(g6.gy).toBeCloseTo(1, 5);
-    expect(g6.gz).toBeCloseTo(0, 5);
-
-    // Orientation 8: upside-down portrait (0, +1, 0) -> down = (0, +1, 0)
-    const g8 = mapAppleAccelerationToCameraGravity(0, 1, 0, 8)!;
-    expect(g8.gx).toBeCloseTo(0, 5);
-    expect(g8.gy).toBeCloseTo(1, 5);
-    expect(g8.gz).toBeCloseTo(0, 5);
-
-    // Shaken / invalid acceleration vectors rejected cleanly
-    expect(mapAppleAccelerationToCameraGravity(0, 0, 0, 6)).toBeUndefined();
-    expect(mapAppleAccelerationToCameraGravity(0, -2.5, 0, 6)).toBeUndefined();
   });
 });

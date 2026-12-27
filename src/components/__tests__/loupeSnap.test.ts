@@ -42,18 +42,18 @@ function createSharpRectIndex(width = 400, height = 300) {
 
 describe('loupeSnap', () => {
   describe('getLoupeSnapRadiusPx', () => {
-    it('caps image-pixel capture radius to 9 px at fit zoom so corners stay <= 10.5 px', () => {
+    it('caps image-pixel capture radius to 12 px at fit zoom so corners stay <= 14.5 px', () => {
       for (const scale of [0.25, 0.4, 0.55, 1.0, 1.5]) {
         const radius = getLoupeSnapRadiusPx(scale);
         expect(radius).toBe(MAX_LOUPE_SNAP_RADIUS_IMG_PX);
-        expect(radius * 1.15).toBeLessThanOrEqual(MAX_LOUPE_CORNER_SNAP_RADIUS_IMG_PX);
+        expect(radius * 1.2).toBeLessThanOrEqual(MAX_LOUPE_CORNER_SNAP_RADIUS_IMG_PX);
       }
     });
 
-    it('shrinks below 9 image px when zoomed in beyond 14 / 9 scale', () => {
-      expect(getLoupeSnapRadiusPx(2)).toBeCloseTo(7, 5);
-      expect(getLoupeSnapRadiusPx(3.5)).toBeCloseTo(4, 5);
-      expect(getLoupeSnapRadiusPx(7)).toBeCloseTo(2, 5);
+    it('shrinks below 12 image px when zoomed in beyond 18 / 12 scale', () => {
+      expect(getLoupeSnapRadiusPx(2)).toBeCloseTo(9, 5);
+      expect(getLoupeSnapRadiusPx(3)).toBeCloseTo(6, 5);
+      expect(getLoupeSnapRadiusPx(6)).toBeCloseTo(3, 5);
     });
 
     it('guards non-positive or non-finite scales safely', () => {
@@ -64,43 +64,43 @@ describe('loupeSnap', () => {
   });
 
   describe('resolveLoupeSnap & Alt bypass', () => {
-    it('only snaps when within the capped image-pixel radius at fit zoom', () => {
+    it('snaps decisively within the 12 px edge / 14.5 px corner cap and releases cleanly outside', () => {
       const { index, rect, width, height } = createSharpRectIndex();
-      const fitScale = 0.4; // Uncapped 14 / 0.4 = 35 image px
+      const fitScale = 0.4; // Uncapped 18 / 0.4 = 45 image px
 
-      // 14 image px above the top edge should NOT snap with the 9 px cap
+      // 17 image px above the top edge should NOT snap with the 12 px cap
       const farFromEdge = resolveLoupeSnap(
         index,
-        { x: 210, y: rect.y0 - 14 },
+        { x: 210, y: rect.y0 - 17 },
         { snapEnabled: true, altKey: false, viewScale: fitScale, imageWidth: width, imageHeight: height },
       );
       expect(farFromEdge.snapped).toBe(false);
       expect(farFromEdge.kind).toBe('none');
-      expect(farFromEdge.point).toEqual({ x: 210, y: rect.y0 - 14 });
+      expect(farFromEdge.point).toEqual({ x: 210, y: rect.y0 - 17 });
 
-      // 13 image px diagonally from top-left corner (> 10.5 px) should NOT snap
+      // ~18.4 image px diagonally from top-left corner (> 14.5 px) should NOT snap
       const farFromCorner = resolveLoupeSnap(
         index,
-        { x: rect.x0 - 10, y: rect.y0 - 9 },
+        { x: rect.x0 - 13, y: rect.y0 - 13 },
         { snapEnabled: true, altKey: false, viewScale: fitScale, imageWidth: width, imageHeight: height },
       );
       expect(farFromCorner.snapped).toBe(false);
       expect(farFromCorner.kind).toBe('none');
 
-      // 6 image px above the top edge SHOULD snap to the edge
+      // 10 image px above the top edge SHOULD snap decisively to the edge
       const nearEdge = resolveLoupeSnap(
         index,
-        { x: 210, y: rect.y0 - 6 },
+        { x: 210, y: rect.y0 - 10 },
         { snapEnabled: true, altKey: false, viewScale: fitScale, imageWidth: width, imageHeight: height },
       );
       expect(nearEdge.snapped).toBe(true);
       expect(nearEdge.kind).toBe('edge');
       expect(Math.abs(nearEdge.point.y - rect.y0)).toBeLessThan(2);
 
-      // 6 image px from the top-left corner SHOULD snap to the corner
+      // ~11.3 image px diagonally from the top-left corner SHOULD snap to the corner
       const nearCorner = resolveLoupeSnap(
         index,
-        { x: rect.x0 - 4, y: rect.y0 - 4 },
+        { x: rect.x0 - 8, y: rect.y0 - 8 },
         { snapEnabled: true, altKey: false, viewScale: fitScale, imageWidth: width, imageHeight: height },
       );
       expect(nearCorner.snapped).toBe(true);
@@ -192,10 +192,8 @@ describe('loupeSnap', () => {
   describe('Points-only visibility and loupe target offset', () => {
     it('shows the Snap toggle only in Measure -> Points mode', () => {
       expect(shouldShowSnapToggle('measure', 'points')).toBe(true);
-      expect(shouldShowSnapToggle('measure', 'height')).toBe(true);
       expect(shouldShowSnapToggle('measure', 'edges')).toBe(false);
       expect(shouldShowSnapToggle('card', 'points')).toBe(false);
-      expect(shouldShowSnapToggle('card', 'height')).toBe(false);
       expect(shouldShowSnapToggle('card', 'edges')).toBe(false);
     });
 

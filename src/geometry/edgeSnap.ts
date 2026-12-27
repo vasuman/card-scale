@@ -1027,8 +1027,8 @@ export function snapImagePoint(
     return { point: rawPoint, kind: 'none', snapped: false, distancePx: Infinity };
   }
 
-  // 1. Corners (highest priority, slightly generous capture radius for crisp corner lock)
-  const cornerRadius = searchRadiusPx * 1.15;
+  // 1. Corners (highest priority, generous capture radius for crisp corner lock)
+  const cornerRadius = searchRadiusPx * 1.2;
   let bestCorner: SnapCorner | null = null;
   let bestCornerDist = Infinity;
   let bestCornerScore = Infinity;
@@ -1074,10 +1074,10 @@ export function snapImagePoint(
       bestLineDist = d;
       const nearStart = Math.hypot(rawPoint.x - line.a.x, rawPoint.y - line.a.y);
       const nearEnd = Math.hypot(rawPoint.x - line.b.x, rawPoint.y - line.b.y);
-      if (nearStart <= searchRadiusPx * 0.7) {
+      if (nearStart <= searchRadiusPx * 0.78) {
         bestLinePt = line.a;
         bestLineIsEndpoint = true;
-      } else if (nearEnd <= searchRadiusPx * 0.7) {
+      } else if (nearEnd <= searchRadiusPx * 0.78) {
         bestLinePt = line.b;
         bestLineIsEndpoint = true;
       } else {
@@ -1120,7 +1120,7 @@ export function snapImagePoint(
     for (let x = x0; x <= x1; x++) {
       const idx = row + x;
       const rm = ridge[idx];
-      if (rm < edgeThresh * 0.75) continue;
+      if (rm < edgeThresh * 0.65) continue;
       const dx = x - wx;
       const dSq = dx * dx + dy * dy;
       if (dSq > rWorkSq) continue;

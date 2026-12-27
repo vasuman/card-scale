@@ -1,8 +1,8 @@
 .ultrawide-hint-wrap {
   position: fixed;
   left: 12px;
-  right: 62px;
-  bottom: calc(max(12px, env(safe-area-inset-bottom)) + 108px);
+  right: 58px;
+  bottom: calc(max(12px, env(safe-area-inset-bottom)) + 74px);
   display: flex;
   justify-content: center;
   pointer-events: none;
