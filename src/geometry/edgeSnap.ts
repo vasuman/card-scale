@@ -48,7 +48,8 @@ export interface RgbaImageInput {
   height: number;
 }
 
-const MAX_WORK_DIM = 640;
+const MAX_WORK_DIM = 1024;
+const REF_WORK_DIM = 640;
 
 function smoothChannel3x3(src: Float32Array, tmp: Float32Array, dst: Float32Array, w: number, h: number) {
   for (let y = 0; y < h; y++) {
@@ -190,8 +191,8 @@ function extractWorkRgbaFromCanvas(
 }
 
 /**
- * Builds a fast client-side edge, corner, and straight-line snap index from
- * max-channel RGB gradients. Runs in <25 ms on typical photos.
+ * Builds a client-side edge, corner, and straight-line snap index from
+ * max-channel RGB gradients at up to 1024 px working resolution.
  */
 export function buildEdgeSnapIndex(source: HTMLCanvasElement | RgbaImageInput): EdgeSnapIndex {
   let srcW: number;
@@ -229,12 +230,12 @@ export function buildEdgeSnapIndex(source: HTMLCanvasElement | RgbaImageInput): 
 
   const n = workW * workH;
   const tmp = new Float32Array(n);
-  const r = new Float32Array(n);
-  const g = new Float32Array(n);
-  const b = new Float32Array(n);
-  smoothChannel3x3(rRaw, tmp, r, workW, workH);
-  smoothChannel3x3(gRaw, tmp, g, workW, workH);
-  smoothChannel3x3(bRaw, tmp, b, workW, workH);
+  smoothChannel3x3(rRaw, tmp, rRaw, workW, workH);
+  smoothChannel3x3(gRaw, tmp, gRaw, workW, workH);
+  smoothChannel3x3(bRaw, tmp, bRaw, workW, workH);
+  const r = rRaw;
+  const g = gRaw;
+  const b = bRaw;
 
   // Max-channel RGB Sobel gradients
   const gx = new Float32Array(n);
@@ -364,11 +365,10 @@ export function buildEdgeSnapIndex(source: HTMLCanvasElement | RgbaImageInput): 
     srcW,
     srcH,
     edgeThresh,
-    scale,
   );
 
   // Extend Auto-edge straight segments to nearby qualifying virtual outer corners
-  const lines = extendLinesToVirtualCorners(rawLines, virtualCorners, scale);
+  const lines = extendLinesToVirtualCorners(rawLines, virtualCorners, srcW, srcH);
 
   // Shi-Tomasi corners merged with crisp virtual corners (virtual corners take priority)
   const corners = extractCorners(
@@ -379,7 +379,6 @@ export function buildEdgeSnapIndex(source: HTMLCanvasElement | RgbaImageInput): 
     srcW,
     srcH,
     edgeThresh,
-    scale,
     virtualCorners,
   );
 
@@ -455,7 +454,14 @@ function extractStraightLines(
   }
   seeds.sort((a, b) => ridge[b] - ridge[a]);
 
-  const minLenWork = Math.max(18, Math.min(36, Math.min(w, h) * 0.055));
+  const workScale = Math.max(1, Math.max(w, h) / REF_WORK_DIM);
+  const minMergedLenWork = Math.max(
+    18 * workScale,
+    Math.min(36 * workScale, Math.min(w, h) * 0.055),
+  );
+  // Allow shorter collinear sub-segments to survive region growing so they can
+  // merge across brief specular highlights before enforcing minMergedLenWork.
+  const minLenWork = Math.max(14, minMergedLenWork * 0.65);
   const cosAngleTol = Math.cos((15 * Math.PI) / 180);
   const queue = new Int32Array(n);
   const regionPts: number[] = [];
@@ -619,7 +625,7 @@ function extractStraightLines(
         const omx = 0.5 * (other.x0 + other.x1);
         const omy = 0.5 * (other.y0 + other.y1);
         const perp = Math.abs((omx - cur.x0) * cur.nx + (omy - cur.y0) * cur.ny);
-        if (perp > 2.2) continue;
+        if (perp > 2.2 * Math.sqrt(workScale)) continue;
 
         const tA = (other.x0 - cur.x0) * cur.tx + (other.y0 - cur.y0) * cur.ty;
         const tB = (other.x1 - cur.x0) * cur.tx + (other.y1 - cur.y0) * cur.ty;
@@ -627,7 +633,7 @@ function extractStraightLines(
         const oMax = Math.max(tA, tB);
 
         const gap = Math.max(0, oMin - cur.length, -oMax);
-        if (gap > 7) continue;
+        if (gap > 7 * workScale) continue;
 
         const newMin = Math.min(0, oMin);
         const newMax = Math.max(cur.length, oMax);
@@ -651,6 +657,7 @@ function extractStraightLines(
   const invScaleX = srcW / w;
   const invScaleY = srcH / h;
   return merged
+    .filter((seg) => seg.length >= minMergedLenWork)
     .sort((a, b) => b.length * b.strength - a.length * a.strength)
     .slice(0, 90)
     .map((seg) => {
@@ -699,12 +706,13 @@ function hasFilletEdgeSupport(
 
     const wx = Math.round(srcToWork(px, scaleX));
     const wy = Math.round(srcToWork(py, scaleY));
+    const filletSearchR = Math.max(2, Math.round(2 * Math.max(1, Math.max(workW, workH) / REF_WORK_DIM)));
     let found = false;
-    for (let dy = -2; dy <= 2 && !found; dy++) {
+    for (let dy = -filletSearchR; dy <= filletSearchR && !found; dy++) {
       const yy = wy + dy;
       if (yy < 1 || yy >= workH - 1) continue;
       const row = yy * workW;
-      for (let dx = -2; dx <= 2; dx++) {
+      for (let dx = -filletSearchR; dx <= filletSearchR; dx++) {
         const xx = wx + dx;
         if (xx < 1 || xx >= workW - 1) continue;
         if (mag[row + xx] >= supportThresh) {
@@ -727,16 +735,15 @@ function findVirtualCorners(
   srcW: number,
   srcH: number,
   edgeThresh: number,
-  scale: number,
 ): VirtualCorner[] {
-  const invScale = 1 / scale;
+  const imgUnit = Math.max(1, Math.max(srcW, srcH) / REF_WORK_DIM);
   const scaleX = workW / srcW;
   const scaleY = workH / srcH;
-  const inwardTol = 5 * invScale;
-  const filletCheckThreshPx = 5 * invScale;
+  const inwardTol = 5 * imgUnit;
+  const filletCheckThreshPx = 5 * imgUnit;
   const supportThresh = edgeThresh * 0.4;
-  const maxAbsExtPx = 28 * invScale;
-  const minExtPx = 6 * invScale;
+  const maxAbsExtPx = 28 * imgUnit;
+  const minExtPx = 6 * imgUnit;
 
   const maxExtFor = (lenPx: number) =>
     Math.min(maxAbsExtPx, Math.max(minExtPx, 0.25 * lenPx));
@@ -806,7 +813,9 @@ function findVirtualCorners(
         out1,
         out2,
         sinAng,
-        strength: Math.max(l1.strength, l2.strength) * 1.15,
+        strength:
+          0.7 * Math.max(l1.strength, l2.strength) +
+          0.45 * Math.min(l1.strength, l2.strength),
       });
     }
   }
@@ -817,12 +826,13 @@ function findVirtualCorners(
 function extendLinesToVirtualCorners(
   rawLines: readonly DetectedEdgeLine[],
   virtualCorners: readonly VirtualCorner[],
-  scale: number,
+  srcW: number,
+  srcH: number,
 ): DetectedEdgeLine[] {
-  const invScale = 1 / scale;
+  const imgUnit = Math.max(1, Math.max(srcW, srcH) / REF_WORK_DIM);
   const minSinAngForExtension = 0.45; // >= ~27 deg prevents glancing far-field projections
-  const bestA = new Array<{ pt: Point; out: number } | null>(rawLines.length).fill(null);
-  const bestB = new Array<{ pt: Point; out: number } | null>(rawLines.length).fill(null);
+  const bestA = new Array<{ pt: Point; score: number } | null>(rawLines.length).fill(null);
+  const bestB = new Array<{ pt: Point; score: number } | null>(rawLines.length).fill(null);
 
   const consider = (
     lineIdx: number,
@@ -835,13 +845,14 @@ function extendLinesToVirtualCorners(
     if (out <= 0 || sinAng < minSinAngForExtension) return;
     const line = rawLines[lineIdx];
     const other = rawLines[otherIdx];
-    if (out > 3 * invScale && other.lengthPx < Math.max(18 * invScale, 0.08 * line.lengthPx)) {
+    if (out > 3 * imgUnit && other.lengthPx < Math.max(18 * imgUnit, 0.08 * line.lengthPx)) {
       return;
     }
+    const score = other.strength / (1 + out / (12 * imgUnit));
     const target = end === 'a' ? bestA : bestB;
     const prev = target[lineIdx];
-    if (!prev || out < prev.out) {
-      target[lineIdx] = { pt, out };
+    if (!prev || score > prev.score) {
+      target[lineIdx] = { pt, score };
     }
   };
 
@@ -879,7 +890,6 @@ function extractCorners(
   srcW: number,
   srcH: number,
   edgeThresh: number,
-  scale: number,
   virtualCorners: readonly VirtualCorner[],
 ): SnapCorner[] {
   const n = w * h;
@@ -896,12 +906,12 @@ function extractCorners(
   }
 
   const tmp = new Float32Array(n);
-  const sxx = new Float32Array(n);
-  const syy = new Float32Array(n);
-  const sxy = new Float32Array(n);
-  boxSmooth5(ixx, tmp, sxx, w, h);
-  boxSmooth5(iyy, tmp, syy, w, h);
-  boxSmooth5(ixy, tmp, sxy, w, h);
+  boxSmooth5(ixx, tmp, ixx, w, h);
+  boxSmooth5(iyy, tmp, iyy, w, h);
+  boxSmooth5(ixy, tmp, ixy, w, h);
+  const sxx = ixx;
+  const syy = iyy;
+  const sxy = ixy;
 
   const response = new Float32Array(n);
   let maxResp = 0;
@@ -921,22 +931,25 @@ function extractCorners(
 
   const minFloor = edgeThresh * edgeThresh * 0.22;
   const cornerThresh = Math.max(minFloor, maxResp * 0.035);
-  const invScale = 1 / scale;
+  const imgUnit = Math.max(1, Math.max(srcW, srcH) / REF_WORK_DIM);
+  const workScale = Math.max(1, Math.max(w, h) / REF_WORK_DIM);
+  const nmsR = Math.max(3, Math.round(3 * workScale));
+  const margin = nmsR + 1;
   const invScaleX = srcW / w;
   const invScaleY = srcH / h;
   const stCorners: SnapCorner[] = [];
 
-  for (let y = 4; y < h - 4; y++) {
+  for (let y = margin; y < h - margin; y++) {
     const row = y * w;
-    for (let x = 4; x < w - 4; x++) {
+    for (let x = margin; x < w - margin; x++) {
       const i = row + x;
       const v = response[i];
       if (v < cornerThresh) continue;
 
       let isMax = true;
-      for (let dy = -3; dy <= 3 && isMax; dy++) {
+      for (let dy = -nmsR; dy <= nmsR && isMax; dy++) {
         const r = (y + dy) * w;
-        for (let dx = -3; dx <= 3; dx++) {
+        for (let dx = -nmsR; dx <= nmsR; dx++) {
           if (dx === 0 && dy === 0) continue;
           if (response[r + x + dx] > v) {
             isMax = false;
@@ -967,7 +980,7 @@ function extractCorners(
   // Deduplicate virtual corners against each other (strongest wins)
   const sortedVirtual = [...virtualCorners].sort((a, b) => b.strength - a.strength);
   const keptVirtual: Array<{ corner: SnapCorner; suppressRadius: number }> = [];
-  const virtDupRadius = 4 * invScale;
+  const virtDupRadius = 4 * imgUnit;
 
   for (let i = 0; i < sortedVirtual.length; i++) {
     const vc = sortedVirtual[i];
@@ -976,7 +989,7 @@ function extractCorners(
     );
     if (!dup) {
       const maxOut = Math.max(vc.out1, vc.out2);
-      const suppressRadius = Math.max(5 * invScale, Math.min(14 * invScale, maxOut * 0.95));
+      const suppressRadius = Math.max(5 * imgUnit, Math.min(14 * imgUnit, maxOut * 0.95));
       keptVirtual.push({
         corner: { x: vc.x, y: vc.y, strength: vc.strength },
         suppressRadius,

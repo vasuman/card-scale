@@ -15,11 +15,56 @@ export interface PhotoCanvasMetadata {
   exif: PhotoExif | null;
 }
 
-const MAX_DIMENSION = 2800;
+export const MAX_DIMENSION = 3600;
 const canvasMetadataMap = new WeakMap<HTMLCanvasElement, PhotoCanvasMetadata>();
 
 export function getPhotoMetadata(canvas: HTMLCanvasElement): PhotoCanvasMetadata | undefined {
   return canvasMetadataMap.get(canvas);
+}
+
+/**
+ * Returns a Float32Array-compatible view that defers allocating a full-resolution
+ * linear luma buffer until an element or TypedArray property is actually read.
+ * Callers passing `photo.luma` into `refineCardQuad` or `detectCardInCanvas`
+ * resolve the registered `rgba` buffer directly with zero extra allocation.
+ */
+export function createLazyLumaView(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  computeLuma: (rgba: Uint8ClampedArray, width: number, height: number) => Float32Array = extractLuma,
+): Float32Array {
+  let materialized: Float32Array | null = null;
+  const ensure = (): Float32Array => {
+    if (!materialized) {
+      materialized = computeLuma(rgba, width, height);
+    }
+    return materialized;
+  };
+
+  const proxy = new Proxy(new Float32Array(0), {
+    get(_target, prop) {
+      const buf = ensure();
+      const value = Reflect.get(buf, prop, buf);
+      return typeof value === 'function' ? value.bind(buf) : value;
+    },
+    set(_target, prop, value) {
+      const buf = ensure();
+      return Reflect.set(buf, prop, value, buf);
+    },
+    has(_target, prop) {
+      return Reflect.has(ensure(), prop);
+    },
+    ownKeys() {
+      return Reflect.ownKeys(ensure());
+    },
+    getOwnPropertyDescriptor(_target, prop) {
+      return Reflect.getOwnPropertyDescriptor(ensure(), prop);
+    },
+  });
+
+  registerRgbaForLuma(proxy, rgba);
+  return proxy;
 }
 
 function drawScaledToCanvas(
@@ -45,8 +90,7 @@ function drawScaledToCanvas(
   ctx.drawImage(source, 0, 0, width, height);
 
   const rgba = ctx.getImageData(0, 0, width, height).data;
-  const luma = extractLuma(rgba, width, height);
-  registerRgbaForLuma(luma, rgba);
+  const luma = createLazyLumaView(rgba, width, height);
   canvasMetadataMap.set(canvas, { rgba, exif });
 
   return { canvas, luma, rgba, width, height, exif };

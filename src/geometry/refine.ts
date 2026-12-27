@@ -112,10 +112,30 @@ export function sampleBilinear(
 
   const row0 = y0 * width;
   const row1 = y1 * width;
-  const v00 = luma[row0 + x0];
-  const v10 = luma[row0 + x1];
-  const v01 = luma[row1 + x0];
-  const v11 = luma[row1 + x1];
+  const rgba = lumaToRgbaMap.get(luma);
+  let v00: number;
+  let v10: number;
+  let v01: number;
+  let v11: number;
+  if (rgba) {
+    const linearLumaAt = (idx: number): number => {
+      const p = idx << 2;
+      return (
+        0.2126 * SRGB_TO_LINEAR_255[rgba[p]] +
+        0.7152 * SRGB_TO_LINEAR_255[rgba[p + 1]] +
+        0.0722 * SRGB_TO_LINEAR_255[rgba[p + 2]]
+      );
+    };
+    v00 = linearLumaAt(row0 + x0);
+    v10 = linearLumaAt(row0 + x1);
+    v01 = linearLumaAt(row1 + x0);
+    v11 = linearLumaAt(row1 + x1);
+  } else {
+    v00 = luma[row0 + x0];
+    v10 = luma[row0 + x1];
+    v01 = luma[row1 + x0];
+    v11 = luma[row1 + x1];
+  }
 
   const top = v00 + fx * (v10 - v00);
   const bot = v01 + fx * (v11 - v01);

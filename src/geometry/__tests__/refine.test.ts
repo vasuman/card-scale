@@ -8,7 +8,7 @@ import {
   measureSegmentMm,
   projectPoint,
 } from '../homography';
-import { extractLuma, refineCardQuad } from '../refine';
+import { extractLuma, refineCardQuad, registerRgbaForLuma, sampleBilinear } from '../refine';
 import type { Quad } from '../types';
 
 /**
@@ -435,5 +435,41 @@ describe('middle-65% Huber-IRLS straight-edge refinement', () => {
     // Opposite polarities must yield matching card dimensions (in gamma space they diverge by ~1 px).
     expect(Math.abs(cardWidth(darkRgbaQuad) - cardWidth(lightRes.quad))).toBeLessThan(0.1);
     expect(Math.abs(cardHeight(darkRgbaQuad) - cardHeight(lightRes.quad))).toBeLessThan(0.1);
+  });
+
+  it('reads registered RGBA directly without touching a deferred luma view', () => {
+    const width = 480;
+    const height = 360;
+    const trueCorners: Quad = [
+      { x: 112.4, y: 94.2 },
+      { x: 342.8, y: 86.5 },
+      { x: 368.1, y: 232.6 },
+      { x: 96.7, y: 244.8 },
+    ];
+    const rgba = renderSyntheticColoredCardRgba(width, height, trueCorners, [26, 44, 124], [56, 44, 36]);
+    const roughCorners: Quad = [
+      { x: trueCorners[0].x + 3.5, y: trueCorners[0].y + 3.1 },
+      { x: trueCorners[1].x - 3.2, y: trueCorners[1].y + 2.8 },
+      { x: trueCorners[2].x - 3.8, y: trueCorners[2].y - 3.0 },
+      { x: trueCorners[3].x + 3.1, y: trueCorners[3].y - 3.4 },
+    ];
+
+    const guardedLuma = new Proxy(new Float32Array(0), {
+      get() {
+        throw new Error('Deferred luma buffer should not be accessed when RGBA is registered');
+      },
+    });
+    registerRgbaForLuma(guardedLuma, rgba);
+
+    const refined = refineCardQuad(guardedLuma, width, height, roughCorners);
+    const direct = refineCardQuad(rgba, width, height, roughCorners);
+    expect(refined.snappedEdges).toBe(4);
+    expect(refined.quad).toEqual(direct.quad);
+
+    const expectedLuma = extractLuma(rgba, width, height);
+    expect(sampleBilinear(guardedLuma, width, height, 200.4, 150.6)).toBeCloseTo(
+      sampleBilinear(expectedLuma, width, height, 200.4, 150.6),
+      5,
+    );
   });
 });
