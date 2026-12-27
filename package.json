@@ -11,7 +11,7 @@
     "test:watch": "vitest"
   },
   "dependencies": {
-    "onnxruntime-web": "^1.21.0",
+    "@litertjs/core": "^2.6.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
   },

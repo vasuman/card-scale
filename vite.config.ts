@@ -5,29 +5,31 @@ import react from '@vitejs/plugin-react';
 import { defineConfig, type Plugin } from 'vite';
 
 const rootDir = dirname(fileURLToPath(import.meta.url));
-const ortDistDir = resolve(rootDir, 'node_modules/onnxruntime-web/dist');
-const ORT_RUNTIME_FILES = [
-  'ort-wasm-simd-threaded.asyncify.mjs',
-  'ort-wasm-simd-threaded.asyncify.wasm',
+const litertWasmDir = resolve(rootDir, 'node_modules/@litertjs/core/wasm');
+const LITERT_RUNTIME_FILES = [
+  'litert_wasm_internal.js',
+  'litert_wasm_internal.wasm',
+  'litert_wasm_compat_internal.js',
+  'litert_wasm_compat_internal.wasm',
 ];
 
-function ortAssetsPlugin(): Plugin {
+function litertAssetsPlugin(): Plugin {
   let outDir = resolve(rootDir, 'dist');
 
   return {
-    name: 'ort-runtime-assets',
+    name: 'litert-runtime-assets',
     configResolved(config) {
       outDir = resolve(config.root, config.build.outDir);
     },
     configureServer(server) {
       server.middlewares.use((req, res, next) => {
         const pathname = (req.url ?? '').split('?')[0];
-        const match = pathname.match(/\/ort\/([^/]+)$/);
-        if (!match || !ORT_RUNTIME_FILES.includes(match[1])) {
+        const match = pathname.match(/\/litert\/([^/]+)$/);
+        if (!match || !LITERT_RUNTIME_FILES.includes(match[1])) {
           next();
           return;
         }
-        const filePath = join(ortDistDir, match[1]);
+        const filePath = join(litertWasmDir, match[1]);
         if (!existsSync(filePath)) {
           next();
           return;
@@ -40,10 +42,10 @@ function ortAssetsPlugin(): Plugin {
       });
     },
     closeBundle() {
-      const targetDir = join(outDir, 'ort');
+      const targetDir = join(outDir, 'litert');
       mkdirSync(targetDir, { recursive: true });
-      for (const file of ORT_RUNTIME_FILES) {
-        copyFileSync(join(ortDistDir, file), join(targetDir, file));
+      for (const file of LITERT_RUNTIME_FILES) {
+        copyFileSync(join(litertWasmDir, file), join(targetDir, file));
       }
     },
   };
@@ -51,11 +53,8 @@ function ortAssetsPlugin(): Plugin {
 
 export default defineConfig({
   base: './',
-  plugins: [react(), ortAssetsPlugin()],
-  resolve: {
-    conditions: ['onnxruntime-web-use-extern-wasm'],
-  },
-  optimizeDeps: {
-    exclude: ['onnxruntime-web'],
+  plugins: [react(), litertAssetsPlugin()],
+  worker: {
+    format: 'iife',
   },
 });

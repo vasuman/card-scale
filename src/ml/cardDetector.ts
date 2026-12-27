@@ -1,10 +1,21 @@
-import * as ort from 'onnxruntime-web/webgpu';
-import { refineCardQuad } from '../geometry/refine';
+import { getPhotoMetadata } from '../components/imageLoader';
+import {
+  selectBestCardCandidate,
+  type CandidateEvaluationInput,
+  type ProjectiveAnalysis,
+} from '../geometry/projective';
+import { refineCardQuad, type EdgeImageBuffer } from '../geometry/refine';
 import type { Quad } from '../geometry/types';
-import { decodeCandidateMaskQuad, decodeDetections } from './postprocess';
-import { MODEL_INPUT_SIZE, preprocessCanvas } from './preprocess';
+import type { PhotoExif } from '../utils/exif';
+import type {
+  InferenceWorkerRequest,
+  InferenceWorkerResponse,
+} from './inference.worker';
+import type { InferenceBackend, LiteRtInferenceOutput } from './litertRunner';
+import { decodeCandidateMaskQuad, decodeDetections, type DetectionCandidate } from './postprocess';
+import { preprocessCanvas } from './preprocess';
 
-export type InferenceBackend = 'webgpu' | 'wasm';
+export type { InferenceBackend };
 
 export interface CardDetectionResult {
   found: boolean;
@@ -14,14 +25,16 @@ export interface CardDetectionResult {
   meanResidualPx?: number;
   snappedEdges?: number;
   backend: InferenceBackend;
+  projective?: ProjectiveAnalysis;
 }
 
-const MODEL_REL_PATH = 'models/yoloe_26n_seg_card.onnx';
+export interface DetectCardOptions {
+  preferredBackend?: InferenceBackend;
+}
 
-let ortConfigured = false;
-let modelBytesPromise: Promise<Uint8Array> | null = null;
-let sessionPromise: Promise<{ session: ort.InferenceSession; backend: InferenceBackend }> | null =
-  null;
+const MODEL_REL_PATH = 'models/yoloe_26n_seg_card_640_fp16.tflite';
+const LITERT_REL_DIR = 'litert/';
+const TOP_K_CANDIDATES = 5;
 
 function resolveRelativeAsset(relPath: string): string {
   const base =
@@ -31,135 +44,154 @@ function resolveRelativeAsset(relPath: string): string {
   return new URL(relPath, base).href;
 }
 
-function configureOrt(): void {
-  if (ortConfigured) return;
-  ort.env.wasm.wasmPaths = resolveRelativeAsset('ort/');
-  ort.env.wasm.numThreads = 1;
-  ort.env.wasm.proxy = false;
-  ort.env.logLevel = 'error';
-  ortConfigured = true;
+interface PendingJob {
+  resolve: (value: LiteRtInferenceOutput) => void;
+  reject: (reason: Error) => void;
 }
 
-async function loadModelBytes(): Promise<Uint8Array> {
-  if (!modelBytesPromise) {
-    modelBytesPromise = fetch(resolveRelativeAsset(MODEL_REL_PATH)).then(async (res) => {
-      if (!res.ok) {
-        throw new Error(`Failed to fetch model (${res.status})`);
-      }
-      return new Uint8Array(await res.arrayBuffer());
-    });
-  }
-  return modelBytesPromise;
-}
+let workerInstance: Worker | null = null;
+let workerVerified = false;
+let workerDisabled = false;
+let nextRequestId = 1;
+const pendingJobs = new Map<number, PendingJob>();
 
-async function hasUsableWebGpu(): Promise<boolean> {
-  if (typeof navigator === 'undefined') return false;
-  const gpu = (navigator as Navigator & { gpu?: { requestAdapter: () => Promise<unknown> } }).gpu;
-  if (!gpu) return false;
-  try {
-    const adapter = await gpu.requestAdapter();
-    return adapter != null;
-  } catch {
-    return false;
-  }
-}
+function getInferenceWorker(): Worker | null {
+  if (workerDisabled || typeof Worker === 'undefined') return null;
 
-async function createSession(
-  bytes: Uint8Array,
-  preferred: InferenceBackend,
-): Promise<{ session: ort.InferenceSession; backend: InferenceBackend }> {
-  const options: ort.InferenceSession.SessionOptions = {
-    executionProviders: preferred === 'webgpu' ? ['webgpu', 'wasm'] : ['wasm'],
-    graphOptimizationLevel: 'all',
-  };
-  const session = await ort.InferenceSession.create(bytes, options);
-  return { session, backend: preferred };
-}
+  if (!workerInstance) {
+    try {
+      // Classic worker gives LiteRT's WASM loader native importScripts() support.
+      const worker = new Worker(new URL('./inference.worker.ts', import.meta.url));
 
-async function getSession(): Promise<{ session: ort.InferenceSession; backend: InferenceBackend }> {
-  if (!sessionPromise) {
-    sessionPromise = (async () => {
-      configureOrt();
-      const bytes = await loadModelBytes();
-      const canWebGpu = await hasUsableWebGpu();
+      worker.onmessage = (ev: MessageEvent<InferenceWorkerResponse>) => {
+        const msg = ev.data;
+        const pending = pendingJobs.get(msg.id);
+        if (!pending) return;
+        pendingJobs.delete(msg.id);
 
-      if (canWebGpu) {
-        try {
-          return await createSession(bytes, 'webgpu');
-        } catch {
-          return await createSession(bytes, 'wasm');
+        if (msg.ok) {
+          workerVerified = true;
+          pending.resolve({
+            output0: msg.output0,
+            output1: msg.output1,
+            backend: msg.backend,
+          });
+        } else {
+          pending.reject(new Error(msg.error));
         }
-      }
-      return await createSession(bytes, 'wasm');
-    })();
+      };
+
+      worker.onerror = (ev) => {
+        const err = new Error(ev.message || 'Inference worker failed to initialize.');
+        for (const job of pendingJobs.values()) {
+          job.reject(err);
+        }
+        pendingJobs.clear();
+        worker.terminate();
+        if (workerInstance === worker) {
+          workerInstance = null;
+        }
+        if (!workerVerified) {
+          workerDisabled = true;
+        }
+      };
+
+      workerInstance = worker;
+    } catch {
+      workerDisabled = true;
+      return null;
+    }
   }
-  return sessionPromise;
+
+  return workerInstance;
 }
 
 async function runInference(
   tensorData: Float32Array,
-): Promise<{
-  output0: Float32Array;
-  output1: Float32Array;
-  backend: InferenceBackend;
-}> {
-  const current = await getSession();
-  const inputTensor = new ort.Tensor('float32', tensorData, [
-    1,
-    3,
-    MODEL_INPUT_SIZE,
-    MODEL_INPUT_SIZE,
-  ]);
+  preferredBackend?: InferenceBackend,
+): Promise<LiteRtInferenceOutput> {
+  const modelUrl = resolveRelativeAsset(MODEL_REL_PATH);
+  const litertBaseUrl = resolveRelativeAsset(LITERT_REL_DIR);
 
-  try {
-    const outputs = await current.session.run({ images: inputTensor });
-    const out0 = outputs.output0 ?? Object.values(outputs)[0];
-    const out1 = outputs.output1 ?? Object.values(outputs)[1];
-    return {
-      output0: out0.data as Float32Array,
-      output1: out1.data as Float32Array,
-      backend: current.backend,
+  const worker = getInferenceWorker();
+  if (worker) {
+    // Keep tensorData intact on the first worker call in case worker startup falls back.
+    const payloadData = workerVerified ? tensorData : new Float32Array(tensorData);
+    const id = nextRequestId++;
+    const req: InferenceWorkerRequest = {
+      id,
+      tensorData: payloadData,
+      modelUrl,
+      litertBaseUrl,
+      preferredBackend,
     };
-  } catch (err) {
-    if (current.backend === 'webgpu') {
-      // Transparently fall back to WASM if a WebGPU shader/device error occurs at runtime.
-      const bytes = await loadModelBytes();
-      const wasmEntry = await createSession(bytes, 'wasm');
-      sessionPromise = Promise.resolve(wasmEntry);
-      const outputs = await wasmEntry.session.run({ images: inputTensor });
-      const out0 = outputs.output0 ?? Object.values(outputs)[0];
-      const out1 = outputs.output1 ?? Object.values(outputs)[1];
-      return {
-        output0: out0.data as Float32Array,
-        output1: out1.data as Float32Array,
-        backend: 'wasm',
-      };
+
+    try {
+      return await new Promise<LiteRtInferenceOutput>((resolve, reject) => {
+        pendingJobs.set(id, { resolve, reject });
+        worker.postMessage(req, [payloadData.buffer]);
+      });
+    } catch {
+      if (!workerVerified) {
+        workerDisabled = true;
+        worker.terminate();
+        if (workerInstance === worker) {
+          workerInstance = null;
+        }
+      } else {
+        throw new Error('Inference worker failed.');
+      }
     }
-    throw err;
   }
+
+  const { runLiteRtInference } = await import('./litertRunner');
+  return runLiteRtInference(tensorData, modelUrl, litertBaseUrl, preferredBackend);
 }
 
 export async function detectCardInCanvas(
   canvas: HTMLCanvasElement,
-  luma: Float32Array,
+  imageBuffer: EdgeImageBuffer,
+  exif?: PhotoExif | null,
+  options?: DetectCardOptions,
 ): Promise<CardDetectionResult> {
+  const photoMeta = getPhotoMetadata(canvas);
+  const effectiveBuffer: EdgeImageBuffer =
+    imageBuffer instanceof Uint8ClampedArray
+      ? imageBuffer
+      : (photoMeta?.rgba ?? imageBuffer);
+  const effectiveExif = exif !== undefined ? exif : (photoMeta?.exif ?? null);
+
   const { tensorData, meta } = preprocessCanvas(canvas);
-  const { output0, output1, backend } = await runInference(tensorData);
-  const candidates = decodeDetections(output0, meta, 0.2, 0.45, 3);
+  const { output0, output1, backend } = await runInference(tensorData, options?.preferredBackend);
+  const candidates = decodeDetections(output0, meta, 0.2, 0.45, TOP_K_CANDIDATES);
+
+  const evaluated: CandidateEvaluationInput<DetectionCandidate>[] = [];
 
   for (const cand of candidates) {
     const extracted = decodeCandidateMaskQuad(cand, output1, meta);
     if (!extracted || extracted.fillRatio < 0.5) continue;
 
-    const refined = refineCardQuad(luma, canvas.width, canvas.height, extracted.quad);
+    const refined = refineCardQuad(effectiveBuffer, canvas.width, canvas.height, extracted.quad);
+    evaluated.push({
+      payload: cand,
+      mlScore: cand.score,
+      roughQuad: extracted.quad,
+      fillRatio: extracted.fillRatio,
+      refined,
+    });
+  }
+
+  const best = selectBestCardCandidate(evaluated, canvas.width, canvas.height, effectiveExif);
+  if (best) {
     return {
       found: true,
-      quad: refined.quad,
-      roughQuad: extracted.quad,
-      score: cand.score,
-      meanResidualPx: refined.meanResidualPx,
-      snappedEdges: refined.snappedEdges,
+      quad: best.quad,
+      roughQuad: best.roughQuad,
+      score: best.mlScore,
+      meanResidualPx: best.refined.meanResidualPx,
+      snappedEdges: best.refined.snappedEdges,
       backend,
+      projective: best.projective,
     };
   }
 
