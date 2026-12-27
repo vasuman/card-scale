@@ -3,6 +3,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import react from '@vitejs/plugin-react';
 import { defineConfig, type Plugin } from 'vite';
+import { cloudflareWebAnalyticsPlugin } from './src/utils/cloudflareAnalytics';
 
 const rootDir = dirname(fileURLToPath(import.meta.url));
 const litertWasmDir = resolve(rootDir, 'node_modules/@litertjs/core/wasm');
@@ -53,7 +54,7 @@ function litertAssetsPlugin(): Plugin {
 
 export default defineConfig({
   base: './',
-  plugins: [react(), litertAssetsPlugin()],
+  plugins: [react(), litertAssetsPlugin(), cloudflareWebAnalyticsPlugin()],
   worker: {
     format: 'iife',
   },
