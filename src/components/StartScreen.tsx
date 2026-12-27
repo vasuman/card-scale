@@ -1,0 +1,202 @@
+import { useEffect, useRef, useState } from 'react';
+import { CameraModal } from './CameraModal';
+import { loadPhotoFromBlob, type LoadedPhoto } from './imageLoader';
+
+interface StartScreenProps {
+  onPhotoLoaded: (photo: LoadedPhoto) => void;
+}
+
+export function StartScreen({ onPhotoLoaded }: StartScreenProps) {
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const captureInputRef = useRef<HTMLInputElement | null>(null);
+  const [cameraOpen, setCameraOpen] = useState(false);
+  const [dragging, setDragging] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const handleBlob = async (blob: Blob) => {
+    setError(null);
+    setLoading(true);
+    try {
+      const photo = await loadPhotoFromBlob(blob);
+      onPhotoLoaded(photo);
+    } catch {
+      setError('Could not read that image. Try a JPEG, PNG, or WebP photo.');
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    const onPaste = (e: ClipboardEvent) => {
+      const items = e.clipboardData?.items;
+      if (!items) return;
+      for (const item of items) {
+        if (item.type.startsWith('image/')) {
+          const file = item.getAsFile();
+          if (file) {
+            e.preventDefault();
+            void handleBlob(file);
+            return;
+          }
+        }
+      }
+    };
+    window.addEventListener('paste', onPaste);
+    return () => window.removeEventListener('paste', onPaste);
+  }, []);
+
+  const handleTakePhoto = () => {
+    setError(null);
+    if (typeof navigator.mediaDevices?.getUserMedia === 'function') {
+      setCameraOpen(true);
+    } else {
+      captureInputRef.current?.click();
+    }
+  };
+
+  const handleFallbackNativeCamera = () => {
+    setCameraOpen(false);
+    captureInputRef.current?.click();
+  };
+
+  return (
+    <main
+      className={`start-screen ${dragging ? 'is-dragging' : ''}`}
+      onDragOver={(e) => {
+        e.preventDefault();
+        setDragging(true);
+      }}
+      onDragLeave={(e) => {
+        if (e.currentTarget === e.target) setDragging(false);
+      }}
+      onDrop={(e) => {
+        e.preventDefault();
+        setDragging(false);
+        const file = e.dataTransfer.files?.[0];
+        if (file && file.type.startsWith('image/')) {
+          void handleBlob(file);
+        }
+      }}
+    >
+      <div className="start-card">
+        <div className="brand-mark" aria-hidden="true">
+          <svg width="36" height="36" viewBox="0 0 32 32" fill="none">
+            <rect
+              x="2.5"
+              y="6.5"
+              width="27"
+              height="19"
+              rx="3"
+              stroke="currentColor"
+              strokeWidth="1.8"
+            />
+            <line
+              x1="7"
+              y1="20.5"
+              x2="25"
+              y2="20.5"
+              stroke="currentColor"
+              strokeWidth="1.6"
+              strokeLinecap="round"
+            />
+            <line
+              x1="7"
+              y1="18.2"
+              x2="7"
+              y2="22.8"
+              stroke="currentColor"
+              strokeWidth="1.6"
+              strokeLinecap="round"
+            />
+            <line
+              x1="16"
+              y1="19"
+              x2="16"
+              y2="22"
+              stroke="currentColor"
+              strokeWidth="1.5"
+              strokeLinecap="round"
+            />
+            <line
+              x1="25"
+              y1="18.2"
+              x2="25"
+              y2="22.8"
+              stroke="currentColor"
+              strokeWidth="1.6"
+              strokeLinecap="round"
+            />
+          </svg>
+        </div>
+
+        <h1 className="start-title">Card Scale</h1>
+        <p className="start-subtitle">
+          Take or choose a photo with any standard credit or ID card to measure flat objects next to
+          it.
+        </p>
+
+        <div className="start-actions">
+          <button
+            type="button"
+            className="btn-primary btn-large"
+            onClick={handleTakePhoto}
+            disabled={loading}
+          >
+            Take Photo
+          </button>
+          <button
+            type="button"
+            className="btn-secondary btn-large"
+            onClick={() => fileInputRef.current?.click()}
+            disabled={loading}
+          >
+            {loading ? 'Opening photo…' : 'Choose Photo'}
+          </button>
+        </div>
+
+        <p className="start-hint">You can also drop an image here or paste from your clipboard.</p>
+        {error ? <p className="start-error">{error}</p> : null}
+      </div>
+
+      <p className="privacy-line">Runs privately in your browser — photos never leave your device.</p>
+
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept="image/*"
+        className="visually-hidden"
+        aria-label="Choose photo"
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          e.target.value = '';
+          if (file) void handleBlob(file);
+        }}
+      />
+
+      <input
+        ref={captureInputRef}
+        type="file"
+        accept="image/*"
+        capture="environment"
+        className="visually-hidden"
+        aria-label="Capture photo with camera"
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          e.target.value = '';
+          if (file) void handleBlob(file);
+        }}
+      />
+
+      {cameraOpen ? (
+        <CameraModal
+          onCapture={(photo) => {
+            setCameraOpen(false);
+            onPhotoLoaded(photo);
+          }}
+          onFallbackNativeCamera={handleFallbackNativeCamera}
+          onClose={() => setCameraOpen(false)}
+        />
+      ) : null}
+    </main>
+  );
+}

@@ -1,0 +1,970 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  createCardCalibration,
+  createDefaultCenteredQuad,
+  distance,
+  isConvexQuad,
+  measureSegmentMm,
+  orderCornersLongEdgeFirst,
+} from '../geometry/homography';
+import { refineCardQuad } from '../geometry/refine';
+import { formatDistance, type Measurement, type Point, type Quad, type Unit } from '../geometry/types';
+import { detectCardInCanvas } from '../ml/cardDetector';
+import type { LoadedPhoto } from './imageLoader';
+import { Loupe } from './Loupe';
+import { MeasurementDrawer } from './MeasurementDrawer';
+
+interface WorkspaceProps {
+  photo: LoadedPhoto;
+  onResetPhoto: () => void;
+}
+
+type Mode = 'card' | 'measure';
+
+interface ViewTransform {
+  scale: number;
+  tx: number;
+  ty: number;
+}
+
+interface LoupeState {
+  imagePoint: Point;
+  clientPoint: Point;
+  isTouch: boolean;
+  label?: string | null;
+}
+
+type DragAction =
+  | { type: 'corner'; index: number }
+  | { type: 'endpoint'; id: string; end: 'a' | 'b' }
+  | {
+      type: 'pan-or-tap';
+      downClient: Point;
+      downLocal: Point;
+      startTx: number;
+      startTy: number;
+      moved: boolean;
+    };
+
+function clampPoint(p: Point, width: number, height: number): Point {
+  return {
+    x: Math.max(0, Math.min(width, p.x)),
+    y: Math.max(0, Math.min(height, p.y)),
+  };
+}
+
+function pointToSegmentDist(p: Point, a: Point, b: Point): number {
+  const vx = b.x - a.x;
+  const vy = b.y - a.y;
+  const lenSq = vx * vx + vy * vy;
+  if (lenSq < 1e-6) return distance(p, a);
+  const t = Math.max(0, Math.min(1, ((p.x - a.x) * vx + (p.y - a.y) * vy) / lenSq));
+  return Math.hypot(p.x - (a.x + t * vx), p.y - (a.y + t * vy));
+}
+
+function drawRoundedRect(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  r: number,
+) {
+  const rad = Math.min(r, w * 0.5, h * 0.5);
+  ctx.beginPath();
+  ctx.moveTo(x + rad, y);
+  ctx.arcTo(x + w, y, x + w, y + h, rad);
+  ctx.arcTo(x + w, y + h, x, y + h, rad);
+  ctx.arcTo(x, y + h, x, y, rad);
+  ctx.arcTo(x, y, x + w, y, rad);
+  ctx.closePath();
+}
+
+function drawPillLabel(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  x: number,
+  y: number,
+  fontSize: number,
+  highlighted: boolean,
+) {
+  ctx.save();
+  ctx.font = `600 ${fontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
+  const metrics = ctx.measureText(text);
+  const padX = fontSize * 0.65;
+  const padY = fontSize * 0.36;
+  const w = metrics.width + padX * 2;
+  const h = fontSize + padY * 2;
+
+  const rx = x - w * 0.5;
+  const ry = y - h * 0.5;
+
+  drawRoundedRect(ctx, rx, ry, w, h, h * 0.5);
+  ctx.fillStyle = highlighted ? '#ffffff' : 'rgba(17, 17, 17, 0.88)';
+  ctx.fill();
+  ctx.lineWidth = Math.max(1, fontSize * 0.09);
+  ctx.strokeStyle = highlighted ? '#111111' : 'rgba(255, 255, 255, 0.25)';
+  ctx.stroke();
+
+  ctx.fillStyle = highlighted ? '#111111' : '#ffffff';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(text, x, y + fontSize * 0.04);
+  ctx.restore();
+}
+
+let nextMeasurementId = 1;
+
+export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
+  const stageRef = useRef<HTMLDivElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  const [stageSize, setStageSize] = useState({ width: 0, height: 0 });
+  const [view, setView] = useState<ViewTransform>({ scale: 1, tx: 0, ty: 0 });
+  const fitScaleRef = useRef(1);
+
+  const [detecting, setDetecting] = useState(true);
+  const [autoFound, setAutoFound] = useState(false);
+  const [mode, setMode] = useState<Mode>('card');
+  const [unit, setUnit] = useState<Unit>('cm');
+  const [quad, setQuad] = useState<Quad>(() =>
+    createDefaultCenteredQuad(photo.width, photo.height),
+  );
+  const [resnapFeedback, setResnapFeedback] = useState<string | null>(null);
+
+  const [measurements, setMeasurements] = useState<Measurement[]>([]);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [draftStart, setDraftStart] = useState<Point | null>(null);
+  const [hoverImagePoint, setHoverImagePoint] = useState<Point | null>(null);
+  const [loupe, setLoupe] = useState<LoupeState | null>(null);
+
+  const activePointersRef = useRef<Map<number, Point>>(new Map());
+  const pinchStartRef = useRef<{
+    dist: number;
+    midLocal: Point;
+    startView: ViewTransform;
+  } | null>(null);
+  const dragRef = useRef<DragAction | null>(null);
+
+  const calibration = useMemo(() => createCardCalibration(quad), [quad]);
+
+  const distancesMm = useMemo(() => {
+    const map = new Map<string, number | null>();
+    if (!calibration) return map;
+    for (const m of measurements) {
+      map.set(m.id, measureSegmentMm(calibration, m.a, m.b));
+    }
+    return map;
+  }, [calibration, measurements]);
+
+  const fitToStage = useCallback(
+    (w: number, h: number) => {
+      if (w <= 0 || h <= 0) return;
+      const pad = 20;
+      const availW = Math.max(40, w - pad * 2);
+      const availH = Math.max(40, h - pad * 2);
+      const scale = Math.min(availW / photo.width, availH / photo.height);
+      fitScaleRef.current = scale;
+      setView({
+        scale,
+        tx: (w - photo.width * scale) * 0.5,
+        ty: (h - photo.height * scale) * 0.5,
+      });
+    },
+    [photo.width, photo.height],
+  );
+
+  // Observe stage container size.
+  useEffect(() => {
+    const el = stageRef.current;
+    if (!el) return;
+    const ro = new ResizeObserver((entries) => {
+      const rect = entries[0]?.contentRect;
+      if (!rect) return;
+      const nextW = Math.round(rect.width);
+      const nextH = Math.round(rect.height);
+      setStageSize((prev) => {
+        if (prev.width === 0 && prev.height === 0 && nextW > 0 && nextH > 0) {
+          fitToStage(nextW, nextH);
+        }
+        return { width: nextW, height: nextH };
+      });
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [fitToStage]);
+
+  // Run automatic card detection on photo load.
+  useEffect(() => {
+    let cancelled = false;
+    setDetecting(true);
+    setAutoFound(false);
+    setMode('card');
+    setMeasurements([]);
+    setSelectedId(null);
+    setDraftStart(null);
+    setResnapFeedback(null);
+
+    detectCardInCanvas(photo.canvas, photo.luma)
+      .then((res) => {
+        if (cancelled) return;
+        if (res.found && res.quad) {
+          setQuad(res.quad);
+          setAutoFound(true);
+        } else {
+          setQuad(createDefaultCenteredQuad(photo.width, photo.height));
+          setAutoFound(false);
+        }
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setQuad(createDefaultCenteredQuad(photo.width, photo.height));
+        setAutoFound(false);
+      })
+      .finally(() => {
+        if (!cancelled) setDetecting(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [photo]);
+
+  // Keyboard shortcuts: Escape cancels draft, Delete/Backspace removes selected measurement.
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setDraftStart(null);
+      } else if ((e.key === 'Backspace' || e.key === 'Delete') && mode === 'measure' && selectedId) {
+        setMeasurements((prev) => prev.filter((m) => m.id !== selectedId));
+        setSelectedId(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [mode, selectedId]);
+
+  const toScreen = useCallback(
+    (p: Point): Point => ({
+      x: p.x * view.scale + view.tx,
+      y: p.y * view.scale + view.ty,
+    }),
+    [view],
+  );
+
+  const toImage = useCallback(
+    (local: Point): Point => ({
+      x: (local.x - view.tx) / view.scale,
+      y: (local.y - view.ty) / view.scale,
+    }),
+    [view],
+  );
+
+  const zoomAt = useCallback(
+    (factor: number, anchorLocal: Point) => {
+      setView((prev) => {
+        const minScale = fitScaleRef.current * 0.55;
+        const maxScale = fitScaleRef.current * 14;
+        const nextScale = Math.max(minScale, Math.min(maxScale, prev.scale * factor));
+        const ratio = nextScale / prev.scale;
+        return {
+          scale: nextScale,
+          tx: anchorLocal.x - (anchorLocal.x - prev.tx) * ratio,
+          ty: anchorLocal.y - (anchorLocal.y - prev.ty) * ratio,
+        };
+      });
+    },
+    [],
+  );
+
+  // Wheel zoom anchored at cursor.
+  useEffect(() => {
+    const el = stageRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const rect = el.getBoundingClientRect();
+      const local = { x: e.clientX - rect.left, y: e.clientY - rect.top };
+      const factor = Math.exp(-e.deltaY * 0.0018);
+      zoomAt(factor, local);
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, [zoomAt]);
+
+  const handleResnap = () => {
+    const res = refineCardQuad(photo.luma, photo.width, photo.height, quad);
+    setQuad(res.quad);
+    if (res.snappedEdges > 0) {
+      setResnapFeedback('Edges aligned');
+      setAutoFound(true);
+    } else {
+      setResnapFeedback('No clearer edges nearby');
+    }
+    window.setTimeout(() => setResnapFeedback(null), 1800);
+  };
+
+  // Render full stage canvas (photo + card quad + measurement overlays).
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas || stageSize.width <= 0 || stageSize.height <= 0) return;
+
+    const dpr = Math.min(window.devicePixelRatio || 1, 3);
+    const pw = Math.round(stageSize.width * dpr);
+    const ph = Math.round(stageSize.height * dpr);
+    if (canvas.width !== pw || canvas.height !== ph) {
+      canvas.width = pw;
+      canvas.height = ph;
+    }
+
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    ctx.save();
+    ctx.scale(dpr, dpr);
+    ctx.clearRect(0, 0, stageSize.width, stageSize.height);
+
+    // Draw photo
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(
+      photo.canvas,
+      view.tx,
+      view.ty,
+      photo.width * view.scale,
+      photo.height * view.scale,
+    );
+
+    const screenQuad = quad.map(toScreen);
+
+    // Draw card outline
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(screenQuad[0].x, screenQuad[0].y);
+    for (let i = 1; i < 4; i++) ctx.lineTo(screenQuad[i].x, screenQuad[i].y);
+    ctx.closePath();
+
+    if (mode === 'card') {
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.1)';
+      ctx.fill();
+      ctx.lineWidth = 4;
+      ctx.strokeStyle = 'rgba(0, 0, 0, 0.65)';
+      ctx.stroke();
+      ctx.lineWidth = 1.8;
+      ctx.strokeStyle = '#ffffff';
+      ctx.stroke();
+
+      // Corner handles
+      for (let i = 0; i < 4; i++) {
+        const pt = screenQuad[i];
+        ctx.beginPath();
+        ctx.arc(pt.x, pt.y, 7, 0, Math.PI * 2);
+        ctx.fillStyle = 'rgba(17, 17, 17, 0.55)';
+        ctx.fill();
+        ctx.lineWidth = 3;
+        ctx.strokeStyle = 'rgba(0, 0, 0, 0.7)';
+        ctx.stroke();
+        ctx.lineWidth = 1.6;
+        ctx.strokeStyle = '#ffffff';
+        ctx.stroke();
+
+        ctx.beginPath();
+        ctx.arc(pt.x, pt.y, 1.8, 0, Math.PI * 2);
+        ctx.fillStyle = '#ffffff';
+        ctx.fill();
+      }
+    } else {
+      ctx.setLineDash([5, 5]);
+      ctx.lineWidth = 2.5;
+      ctx.strokeStyle = 'rgba(0, 0, 0, 0.45)';
+      ctx.stroke();
+      ctx.lineWidth = 1.25;
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.8)';
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+    ctx.restore();
+
+    // Draw measurements
+    for (const m of measurements) {
+      const sa = toScreen(m.a);
+      const sb = toScreen(m.b);
+      const isSelected = m.id === selectedId;
+      const distMm = distancesMm.get(m.id) ?? null;
+
+      // Dual-contrast line
+      ctx.save();
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(sa.x, sa.y);
+      ctx.lineTo(sb.x, sb.y);
+      ctx.lineWidth = isSelected ? 5 : 4;
+      ctx.strokeStyle = 'rgba(0, 0, 0, 0.72)';
+      ctx.stroke();
+      ctx.lineWidth = isSelected ? 2.4 : 1.8;
+      ctx.strokeStyle = '#ffffff';
+      ctx.stroke();
+
+      // Endpoint rings
+      for (const ep of [sa, sb]) {
+        ctx.beginPath();
+        ctx.arc(ep.x, ep.y, isSelected ? 7.5 : 6, 0, Math.PI * 2);
+        ctx.fillStyle = isSelected ? '#ffffff' : 'rgba(17, 17, 17, 0.9)';
+        ctx.fill();
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = isSelected ? '#111111' : '#ffffff';
+        ctx.stroke();
+      }
+      ctx.restore();
+
+      if (distMm !== null) {
+        const mx = 0.5 * (sa.x + sb.x);
+        const my = 0.5 * (sa.y + sb.y);
+        const dx = sb.x - sa.x;
+        const dy = sb.y - sa.y;
+        const len = Math.hypot(dx, dy) || 1;
+        let nx = -dy / len;
+        let ny = dx / len;
+        if (ny > 0) {
+          nx = -nx;
+          ny = -ny;
+        }
+        drawPillLabel(ctx, formatDistance(distMm, unit), mx + nx * 22, my + ny * 22, 13, isSelected);
+      }
+    }
+
+    // Draw draft measurement point & live preview line
+    if (mode === 'measure' && draftStart) {
+      const sa = toScreen(draftStart);
+      if (hoverImagePoint) {
+        const sb = toScreen(hoverImagePoint);
+        ctx.save();
+        ctx.setLineDash([6, 5]);
+        ctx.beginPath();
+        ctx.moveTo(sa.x, sa.y);
+        ctx.lineTo(sb.x, sb.y);
+        ctx.lineWidth = 3.5;
+        ctx.strokeStyle = 'rgba(0, 0, 0, 0.6)';
+        ctx.stroke();
+        ctx.lineWidth = 1.6;
+        ctx.strokeStyle = '#ffffff';
+        ctx.stroke();
+        ctx.restore();
+
+        if (calibration) {
+          const previewMm = measureSegmentMm(calibration, draftStart, hoverImagePoint);
+          if (previewMm !== null) {
+            const mx = 0.5 * (sa.x + sb.x);
+            const my = 0.5 * (sa.y + sb.y);
+            drawPillLabel(ctx, formatDistance(previewMm, unit), mx, my - 22, 12, false);
+          }
+        }
+      }
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(sa.x, sa.y, 7, 0, Math.PI * 2);
+      ctx.fillStyle = '#ffffff';
+      ctx.fill();
+      ctx.lineWidth = 2.2;
+      ctx.strokeStyle = '#111111';
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    ctx.restore();
+  }, [
+    photo,
+    stageSize,
+    view,
+    quad,
+    mode,
+    measurements,
+    selectedId,
+    distancesMm,
+    unit,
+    draftStart,
+    hoverImagePoint,
+    calibration,
+    toScreen,
+  ]);
+
+  const getLocalPoint = (e: React.PointerEvent<HTMLCanvasElement>): Point => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    return { x: e.clientX - rect.left, y: e.clientY - rect.top };
+  };
+
+  const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    e.currentTarget.setPointerCapture(e.pointerId);
+    const local = getLocalPoint(e);
+    activePointersRef.current.set(e.pointerId, local);
+
+    // Two-finger pinch-zoom + pan
+    if (activePointersRef.current.size === 2) {
+      dragRef.current = null;
+      setLoupe(null);
+      const pts = Array.from(activePointersRef.current.values());
+      pinchStartRef.current = {
+        dist: Math.max(1, distance(pts[0], pts[1])),
+        midLocal: { x: 0.5 * (pts[0].x + pts[1].x), y: 0.5 * (pts[0].y + pts[1].y) },
+        startView: view,
+      };
+      return;
+    }
+
+    if (activePointersRef.current.size > 2) return;
+
+    const isTouch = e.pointerType === 'touch';
+    const hitRadius = isTouch ? 28 : 18;
+
+    if (mode === 'card') {
+      let bestCorner = -1;
+      let bestDist = hitRadius;
+      for (let i = 0; i < 4; i++) {
+        const d = distance(local, toScreen(quad[i]));
+        if (d < bestDist) {
+          bestDist = d;
+          bestCorner = i;
+        }
+      }
+
+      if (bestCorner >= 0) {
+        dragRef.current = { type: 'corner', index: bestCorner };
+        setLoupe({
+          imagePoint: quad[bestCorner],
+          clientPoint: { x: e.clientX, y: e.clientY },
+          isTouch,
+        });
+        return;
+      }
+    } else if (mode === 'measure') {
+      let bestHit: { id: string; end: 'a' | 'b'; pt: Point } | null = null;
+      let bestDist = hitRadius;
+      for (const m of measurements) {
+        for (const end of ['a', 'b'] as const) {
+          const d = distance(local, toScreen(m[end]));
+          if (d < bestDist) {
+            bestDist = d;
+            bestHit = { id: m.id, end, pt: m[end] };
+          }
+        }
+      }
+
+      if (bestHit) {
+        setSelectedId(bestHit.id);
+        setDraftStart(null);
+        dragRef.current = { type: 'endpoint', id: bestHit.id, end: bestHit.end };
+        const distMm = distancesMm.get(bestHit.id) ?? null;
+        setLoupe({
+          imagePoint: bestHit.pt,
+          clientPoint: { x: e.clientX, y: e.clientY },
+          isTouch,
+          label: distMm !== null ? formatDistance(distMm, unit) : null,
+        });
+        return;
+      }
+    }
+
+    dragRef.current = {
+      type: 'pan-or-tap',
+      downClient: { x: e.clientX, y: e.clientY },
+      downLocal: local,
+      startTx: view.tx,
+      startTy: view.ty,
+      moved: false,
+    };
+  };
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const local = getLocalPoint(e);
+
+    if (activePointersRef.current.has(e.pointerId)) {
+      activePointersRef.current.set(e.pointerId, local);
+    }
+
+    if (activePointersRef.current.size === 2 && pinchStartRef.current) {
+      const pts = Array.from(activePointersRef.current.values());
+      const curDist = Math.max(1, distance(pts[0], pts[1]));
+      const curMid = { x: 0.5 * (pts[0].x + pts[1].x), y: 0.5 * (pts[0].y + pts[1].y) };
+      const { dist, midLocal, startView } = pinchStartRef.current;
+
+      const minScale = fitScaleRef.current * 0.55;
+      const maxScale = fitScaleRef.current * 14;
+      const nextScale = Math.max(minScale, Math.min(maxScale, startView.scale * (curDist / dist)));
+      const ratio = nextScale / startView.scale;
+
+      setView({
+        scale: nextScale,
+        tx: curMid.x - (midLocal.x - startView.tx) * ratio,
+        ty: curMid.y - (midLocal.y - startView.ty) * ratio,
+      });
+      return;
+    }
+
+    const drag = dragRef.current;
+    if (!drag) {
+      if (mode === 'measure' && draftStart && e.pointerType === 'mouse') {
+        setHoverImagePoint(clampPoint(toImage(local), photo.width, photo.height));
+      } else if (hoverImagePoint) {
+        setHoverImagePoint(null);
+      }
+      return;
+    }
+
+    const isTouch = e.pointerType === 'touch';
+
+    if (drag.type === 'corner') {
+      const nextImg = clampPoint(toImage(local), photo.width, photo.height);
+      const nextQuad: Quad = [quad[0], quad[1], quad[2], quad[3]];
+      nextQuad[drag.index] = nextImg;
+      if (isConvexQuad(nextQuad)) {
+        setQuad(nextQuad);
+        setLoupe({
+          imagePoint: nextImg,
+          clientPoint: { x: e.clientX, y: e.clientY },
+          isTouch,
+        });
+      }
+      return;
+    }
+
+    if (drag.type === 'endpoint') {
+      const nextImg = clampPoint(toImage(local), photo.width, photo.height);
+      let liveLabel: string | null = null;
+      setMeasurements((prev) =>
+        prev.map((m) => {
+          if (m.id !== drag.id) return m;
+          const updated = drag.end === 'a' ? { ...m, a: nextImg } : { ...m, b: nextImg };
+          if (calibration) {
+            const mm = measureSegmentMm(calibration, updated.a, updated.b);
+            liveLabel = mm !== null ? formatDistance(mm, unit) : null;
+          }
+          return updated;
+        }),
+      );
+      setLoupe({
+        imagePoint: nextImg,
+        clientPoint: { x: e.clientX, y: e.clientY },
+        isTouch,
+        label: liveLabel,
+      });
+      return;
+    }
+
+    if (drag.type === 'pan-or-tap') {
+      const dx = e.clientX - drag.downClient.x;
+      const dy = e.clientY - drag.downClient.y;
+      if (!drag.moved && Math.hypot(dx, dy) > 7) {
+        drag.moved = true;
+      }
+      if (drag.moved) {
+        setView((prev) => ({
+          ...prev,
+          tx: drag.startTx + dx,
+          ty: drag.startTy + dy,
+        }));
+      }
+    }
+  };
+
+  const finishPointer = (e: React.PointerEvent<HTMLCanvasElement>, cancelled = false) => {
+    activePointersRef.current.delete(e.pointerId);
+    if (activePointersRef.current.size < 2) {
+      pinchStartRef.current = null;
+    }
+
+    const drag = dragRef.current;
+    dragRef.current = null;
+    setLoupe(null);
+
+    if (cancelled || !drag) return;
+
+    if (drag.type === 'corner') {
+      setQuad((prev) => orderCornersLongEdgeFirst(prev));
+      return;
+    }
+
+    if (drag.type === 'pan-or-tap' && !drag.moved && mode === 'measure') {
+      const local = getLocalPoint(e);
+
+      // Check if user tapped an existing measurement line to select it
+      if (!draftStart) {
+        for (const m of measurements) {
+          if (pointToSegmentDist(local, toScreen(m.a), toScreen(m.b)) < 14) {
+            setSelectedId(m.id);
+            return;
+          }
+        }
+      }
+
+      const imgPt = clampPoint(toImage(local), photo.width, photo.height);
+      if (!draftStart) {
+        setDraftStart(imgPt);
+      } else {
+        if (distance(toScreen(draftStart), local) >= 4) {
+          const id = `m-${nextMeasurementId++}`;
+          setMeasurements((prev) => [...prev, { id, a: draftStart, b: imgPt }]);
+          setSelectedId(id);
+        }
+        setDraftStart(null);
+        setHoverImagePoint(null);
+      }
+    }
+  };
+
+  const handleSaveImage = () => {
+    const out = document.createElement('canvas');
+    out.width = photo.width;
+    out.height = photo.height;
+    const ctx = out.getContext('2d');
+    if (!ctx) return;
+
+    ctx.drawImage(photo.canvas, 0, 0);
+
+    const scaleBase = Math.max(photo.width, photo.height) / 1000;
+    const strokeUnit = Math.max(1.5, scaleBase * 2.5);
+
+    // Subtle card reference outline
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(quad[0].x, quad[0].y);
+    for (let i = 1; i < 4; i++) ctx.lineTo(quad[i].x, quad[i].y);
+    ctx.closePath();
+    ctx.setLineDash([strokeUnit * 3, strokeUnit * 3]);
+    ctx.lineWidth = strokeUnit * 1.4;
+    ctx.strokeStyle = 'rgba(0, 0, 0, 0.5)';
+    ctx.stroke();
+    ctx.lineWidth = strokeUnit * 0.7;
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.85)';
+    ctx.stroke();
+    ctx.restore();
+
+    // Measurements
+    const fontSize = Math.round(Math.max(14, scaleBase * 22));
+    for (const m of measurements) {
+      const distMm = distancesMm.get(m.id) ?? null;
+
+      ctx.save();
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(m.a.x, m.a.y);
+      ctx.lineTo(m.b.x, m.b.y);
+      ctx.lineWidth = strokeUnit * 2.2;
+      ctx.strokeStyle = 'rgba(0, 0, 0, 0.75)';
+      ctx.stroke();
+      ctx.lineWidth = strokeUnit * 1.05;
+      ctx.strokeStyle = '#ffffff';
+      ctx.stroke();
+
+      for (const ep of [m.a, m.b]) {
+        ctx.beginPath();
+        ctx.arc(ep.x, ep.y, strokeUnit * 2.6, 0, Math.PI * 2);
+        ctx.fillStyle = 'rgba(17, 17, 17, 0.9)';
+        ctx.fill();
+        ctx.lineWidth = strokeUnit * 0.9;
+        ctx.strokeStyle = '#ffffff';
+        ctx.stroke();
+      }
+      ctx.restore();
+
+      if (distMm !== null) {
+        const mx = 0.5 * (m.a.x + m.b.x);
+        const my = 0.5 * (m.a.y + m.b.y);
+        const dx = m.b.x - m.a.x;
+        const dy = m.b.y - m.a.y;
+        const len = Math.hypot(dx, dy) || 1;
+        let nx = -dy / len;
+        let ny = dx / len;
+        if (ny > 0) {
+          nx = -nx;
+          ny = -ny;
+        }
+        drawPillLabel(
+          ctx,
+          formatDistance(distMm, unit),
+          mx + nx * fontSize * 1.4,
+          my + ny * fontSize * 1.4,
+          fontSize,
+          false,
+        );
+      }
+    }
+
+    out.toBlob((blob) => {
+      if (!blob) return;
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'card-scale-measurement.png';
+      a.click();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }, 'image/png');
+  };
+
+  const statusMessage = detecting
+    ? 'Finding card…'
+    : resnapFeedback
+      ? resnapFeedback
+      : mode === 'card'
+        ? autoFound
+          ? 'Card locked — drag corners to fine-tune'
+          : 'Align the four corners with your card'
+        : draftStart
+          ? 'Tap the second point to finish'
+          : 'Tap two points to measure · drag endpoints to refine';
+
+  return (
+    <div className="workspace">
+      <header className="topbar">
+        <button type="button" className="btn-ghost" onClick={onResetPhoto}>
+          New photo
+        </button>
+
+        <div className="segmented" role="tablist" aria-label="Workspace mode">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mode === 'card'}
+            className={`seg-btn ${mode === 'card' ? 'active' : ''}`}
+            onClick={() => {
+              setMode('card');
+              setDraftStart(null);
+              setHoverImagePoint(null);
+              setResnapFeedback(null);
+            }}
+          >
+            Card
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mode === 'measure'}
+            className={`seg-btn ${mode === 'measure' ? 'active' : ''}`}
+            disabled={!calibration}
+            onClick={() => {
+              setMode('measure');
+              setResnapFeedback(null);
+            }}
+          >
+            Measure
+          </button>
+        </div>
+
+        <div className="segmented segmented-units" role="group" aria-label="Units">
+          {(['cm', 'mm', 'in'] as const).map((u) => (
+            <button
+              key={u}
+              type="button"
+              className={`seg-btn ${unit === u ? 'active' : ''}`}
+              onClick={() => setUnit(u)}
+            >
+              {u}
+            </button>
+          ))}
+        </div>
+      </header>
+
+      <div className="stage" ref={stageRef}>
+        <canvas
+          ref={canvasRef}
+          className={`stage-canvas ${mode === 'measure' ? 'cursor-crosshair' : ''}`}
+          onPointerDown={handlePointerDown}
+          onPointerMove={handlePointerMove}
+          onPointerUp={(e) => finishPointer(e, false)}
+          onPointerCancel={(e) => finishPointer(e, true)}
+          onPointerLeave={() => setHoverImagePoint(null)}
+        />
+
+        <div className="stage-hud-top">
+          <div className="status-pill" role="status" aria-live="polite">
+            {detecting ? <span className="spinner-dot" aria-hidden="true" /> : null}
+            <span>{statusMessage}</span>
+          </div>
+        </div>
+
+        <div className="zoom-controls" aria-label="Zoom controls">
+          <button
+            type="button"
+            className="zoom-btn"
+            aria-label="Zoom in"
+            onClick={() =>
+              zoomAt(1.35, { x: stageSize.width * 0.5, y: stageSize.height * 0.5 })
+            }
+          >
+            +
+          </button>
+          <button
+            type="button"
+            className="zoom-btn"
+            aria-label="Zoom out"
+            onClick={() =>
+              zoomAt(1 / 1.35, { x: stageSize.width * 0.5, y: stageSize.height * 0.5 })
+            }
+          >
+            −
+          </button>
+          <button
+            type="button"
+            className="zoom-btn zoom-btn-reset"
+            aria-label="Reset view"
+            onClick={() => fitToStage(stageSize.width, stageSize.height)}
+          >
+            Fit
+          </button>
+        </div>
+
+        {loupe ? (
+          <Loupe
+            sourceCanvas={photo.canvas}
+            imagePoint={loupe.imagePoint}
+            clientPoint={loupe.clientPoint}
+            isTouch={loupe.isTouch}
+            label={loupe.label}
+          />
+        ) : null}
+      </div>
+
+      {mode === 'card' ? (
+        <div className="bottom-bar">
+          <button
+            type="button"
+            className="btn-secondary"
+            onClick={handleResnap}
+            disabled={detecting}
+          >
+            Re-snap edges
+          </button>
+          <button
+            type="button"
+            className="btn-primary"
+            onClick={() => {
+              setMode('measure');
+              setResnapFeedback(null);
+            }}
+            disabled={detecting || !calibration}
+          >
+            Start measuring
+          </button>
+        </div>
+      ) : (
+        <MeasurementDrawer
+          measurements={measurements}
+          distancesMm={distancesMm}
+          selectedId={selectedId}
+          unit={unit}
+          onSelect={(id) => setSelectedId(id)}
+          onDelete={(id) => {
+            setMeasurements((prev) => prev.filter((m) => m.id !== id));
+            setSelectedId((prev) => (prev === id ? null : prev));
+          }}
+          onClearAll={() => {
+            setMeasurements([]);
+            setSelectedId(null);
+            setDraftStart(null);
+          }}
+          onSaveImage={handleSaveImage}
+        />
+      )}
+    </div>
+  );
+}
