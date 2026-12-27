@@ -8,6 +8,24 @@ export interface Line2D {
   c: number;
 }
 
+/**
+ * Accepts either a single-channel grayscale luma buffer (`width * height`) or
+ * a packed 4-channel RGBA buffer (`width * height * 4`). RGBA buffers use
+ * max-channel RGB and CIE Lab orthogonal gradients inside the edge strips.
+ */
+export type EdgeImageBuffer = Float32Array | Uint8ClampedArray;
+
+const lumaToRgbaMap = new WeakMap<Float32Array, Uint8ClampedArray>();
+
+/**
+ * Associates a photo's grayscale luma view with its packed RGBA buffer so
+ * callers passing `photo.luma` automatically benefit from max-channel RGB/Lab
+ * gradient refinement without changing their call signature.
+ */
+export function registerRgbaForLuma(luma: Float32Array, rgba: Uint8ClampedArray): void {
+  lumaToRgbaMap.set(luma, rgba);
+}
+
 interface WeightedPoint {
   x: number;
   y: number;
@@ -16,6 +34,50 @@ interface WeightedPoint {
 
 const MID_START = 0.175;
 const MID_END = 0.825;
+
+// Precomputed sRGB [0..255] -> linear light [0..1] lookup table for fast CIE Lab.
+const SRGB_TO_LINEAR = (() => {
+  const lut = new Float32Array(256);
+  for (let i = 0; i < 256; i++) {
+    const s = i / 255;
+    lut[i] = s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+  }
+  return lut;
+})();
+
+function srgbToLinear(v255: number): number {
+  const c = v255 <= 0 ? 0 : v255 >= 255 ? 255 : v255;
+  const i0 = Math.floor(c);
+  const i1 = i0 < 255 ? i0 + 1 : 255;
+  const f = c - i0;
+  return SRGB_TO_LINEAR[i0] + f * (SRGB_TO_LINEAR[i1] - SRGB_TO_LINEAR[i0]);
+}
+
+function labF(t: number): number {
+  return t > 0.008856451679035631 ? Math.cbrt(t) : 7.787037037037037 * t + 0.13793103448275862;
+}
+
+/**
+ * Converts sRGB [0..255] to CIE Lab scaled to comparable [0..255] perceptual units.
+ */
+function rgbToScaledLab(r: number, g: number, b: number, out: Float32Array, offset: number): void {
+  const rl = srgbToLinear(r);
+  const gl = srgbToLinear(g);
+  const bl = srgbToLinear(b);
+
+  // D65 reference white normalized (Xn = 0.95047, Yn = 1.0, Zn = 1.08883)
+  const x = (0.4124564 * rl + 0.3575761 * gl + 0.1804375 * bl) / 0.95047;
+  const y = 0.2126729 * rl + 0.7151522 * gl + 0.072175 * bl;
+  const z = (0.0193339 * rl + 0.119192 * gl + 0.9503041 * bl) / 1.08883;
+
+  const fx = labF(x);
+  const fy = labF(y);
+  const fz = labF(z);
+
+  out[offset] = (116 * fy - 16) * 2.55;
+  out[offset + 1] = 500 * (fx - fy) * 2.55;
+  out[offset + 2] = 200 * (fy - fz) * 2.55;
+}
 
 export function extractLuma(
   rgba: Uint8ClampedArray,
@@ -56,6 +118,42 @@ export function sampleBilinear(
   const top = v00 + fx * (v10 - v00);
   const bot = v01 + fx * (v11 - v01);
   return top + fy * (bot - top);
+}
+
+function sampleBilinearRgb(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  x: number,
+  y: number,
+  out: Float32Array,
+  offset: number,
+): void {
+  const cx = Math.max(0, Math.min(width - 1.0001, x));
+  const cy = Math.max(0, Math.min(height - 1.0001, y));
+  const x0 = Math.floor(cx);
+  const y0 = Math.floor(cy);
+  const x1 = Math.min(width - 1, x0 + 1);
+  const y1 = Math.min(height - 1, y0 + 1);
+  const fx = cx - x0;
+  const fy = cy - y0;
+  const w00 = (1 - fx) * (1 - fy);
+  const w10 = fx * (1 - fy);
+  const w01 = (1 - fx) * fy;
+  const w11 = fx * fy;
+
+  const row0 = y0 * width;
+  const row1 = y1 * width;
+  const p00 = (row0 + x0) << 2;
+  const p10 = (row0 + x1) << 2;
+  const p01 = (row1 + x0) << 2;
+  const p11 = (row1 + x1) << 2;
+
+  out[offset] = w00 * rgba[p00] + w10 * rgba[p10] + w01 * rgba[p01] + w11 * rgba[p11];
+  out[offset + 1] =
+    w00 * rgba[p00 + 1] + w10 * rgba[p10 + 1] + w01 * rgba[p01 + 1] + w11 * rgba[p11 + 1];
+  out[offset + 2] =
+    w00 * rgba[p00 + 2] + w10 * rgba[p10 + 2] + w01 * rgba[p01 + 2] + w11 * rgba[p11 + 2];
 }
 
 function lineFromPoints(p0: Point, p1: Point): Line2D | null {
@@ -205,7 +303,7 @@ export function fitLineHuberIRLS(
   };
 }
 
-interface StationCandidate {
+interface LumaStationCandidate {
   posX: number;
   posY: number;
   posMag: number;
@@ -214,7 +312,7 @@ interface StationCandidate {
   negMag: number;
 }
 
-function sampleEdgeGradientPeaks(
+function sampleEdgeGradientPeaksLuma(
   luma: Float32Array,
   width: number,
   height: number,
@@ -250,7 +348,7 @@ function sampleEdgeGradientPeaks(
   const minGrad = 3.0;
   const proxScale = Math.max(2, searchRadius * 0.7);
 
-  const stations: StationCandidate[] = [];
+  const stations: LumaStationCandidate[] = [];
 
   for (let i = 0; i < numStations; i++) {
     const t = MID_START + ((MID_END - MID_START) * (i + 0.5)) / numStations;
@@ -302,11 +400,12 @@ function sampleEdgeGradientPeaks(
       const g0 = grad[idx] * sign;
       const gp = grad[idx + 1] * sign;
       const denom = gm - 2 * g0 + gp;
-      const sub = Math.abs(denom) > 1e-6 ? Math.max(-0.5, Math.min(0.5, (0.5 * (gm - gp)) / denom)) : 0;
+      const sub =
+        Math.abs(denom) > 1e-6 ? Math.max(-0.5, Math.min(0.5, (0.5 * (gm - gp)) / denom)) : 0;
       return (idx + sub - halfSteps - 1) * step;
     };
 
-    const cand: StationCandidate = {
+    const cand: LumaStationCandidate = {
       posX: 0,
       posY: 0,
       posMag: 0,
@@ -335,8 +434,6 @@ function sampleEdgeGradientPeaks(
 
   if (stations.length < 6) return [];
 
-  // Prefer consistent border polarity when a dominant polarity exists (>= 62%),
-  // suppressing opposite-polarity interior graphics without breaking two-tone cards.
   let posWins = 0;
   let negWins = 0;
   for (const st of stations) {
@@ -365,17 +462,302 @@ function sampleEdgeGradientPeaks(
   return points;
 }
 
+interface ColorPeak {
+  x: number;
+  y: number;
+  mag: number;
+  score: number;
+  /** Unit CIE Lab transition direction along outward normal. */
+  dL: number;
+  dA: number;
+  dB: number;
+}
+
+/**
+ * Evaluates max-channel RGB + CIE Lab orthogonal gradients lazily inside the
+ * edge strip and applies Lab-vector polarity consensus across stations so
+ * dark or colored isoluminant cards snap cleanly even with near-zero luma contrast.
+ */
+function sampleEdgeGradientPeaksColor(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  pA: Point,
+  pB: Point,
+  centroid: Point,
+  searchRadius: number,
+  step: number,
+): WeightedPoint[] {
+  const dx = pB.x - pA.x;
+  const dy = pB.y - pA.y;
+  const len = Math.hypot(dx, dy);
+  if (len < 12) return [];
+
+  const tx = dx / len;
+  const ty = dy / len;
+
+  let nx = -ty;
+  let ny = tx;
+  const midX = 0.5 * (pA.x + pB.x);
+  const midY = 0.5 * (pA.y + pB.y);
+  if ((midX - centroid.x) * nx + (midY - centroid.y) * ny < 0) {
+    nx = -nx;
+    ny = -ny;
+  }
+
+  const numStations = Math.max(24, Math.min(96, Math.round(len * (MID_END - MID_START))));
+  const halfSteps = Math.max(4, Math.ceil(searchRadius / step));
+  const profileLen = 2 * halfSteps + 3;
+
+  // 6 channels: R, G, B, L*, a*, b* (all scaled to ~0..255 perceptual units)
+  const channels = [
+    new Float32Array(profileLen),
+    new Float32Array(profileLen),
+    new Float32Array(profileLen),
+    new Float32Array(profileLen),
+    new Float32Array(profileLen),
+    new Float32Array(profileLen),
+  ];
+  const grads = [
+    new Float32Array(profileLen),
+    new Float32Array(profileLen),
+    new Float32Array(profileLen),
+    new Float32Array(profileLen),
+    new Float32Array(profileLen),
+    new Float32Array(profileLen),
+  ];
+  const energy = new Float32Array(profileLen);
+  const domChan = new Uint8Array(profileLen);
+
+  const tapRgb = new Float32Array(9); // 3 tangential taps * 3 channels
+  const labTmp = new Float32Array(3);
+
+  const minGrad = 3.0;
+  const proxScale = Math.max(2, searchRadius * 0.7);
+  const inv2Step = 0.5 / step;
+
+  const stationPeaks: ColorPeak[][] = [];
+
+  for (let i = 0; i < numStations; i++) {
+    const t = MID_START + ((MID_END - MID_START) * (i + 0.5)) / numStations;
+    const bx = pA.x + dx * t;
+    const by = pA.y + dy * t;
+
+    for (let k = 0; k < profileLen; k++) {
+      const s = (k - halfSteps - 1) * step;
+      const sx = bx + s * nx;
+      const sy = by + s * ny;
+
+      sampleBilinearRgb(rgba, width, height, sx - 0.5 * tx, sy - 0.5 * ty, tapRgb, 0);
+      sampleBilinearRgb(rgba, width, height, sx, sy, tapRgb, 3);
+      sampleBilinearRgb(rgba, width, height, sx + 0.5 * tx, sy + 0.5 * ty, tapRgb, 6);
+
+      const r = (tapRgb[0] + 2 * tapRgb[3] + tapRgb[6]) * 0.25;
+      const g = (tapRgb[1] + 2 * tapRgb[4] + tapRgb[7]) * 0.25;
+      const b = (tapRgb[2] + 2 * tapRgb[5] + tapRgb[8]) * 0.25;
+
+      rgbToScaledLab(r, g, b, labTmp, 0);
+
+      channels[0][k] = r;
+      channels[1][k] = g;
+      channels[2][k] = b;
+      channels[3][k] = labTmp[0];
+      channels[4][k] = labTmp[1];
+      channels[5][k] = labTmp[2];
+    }
+
+    for (let k = 1; k < profileLen - 1; k++) {
+      let maxAbs = 0;
+      let bestC = 0;
+      for (let c = 0; c < 6; c++) {
+        const gVal = (channels[c][k + 1] - channels[c][k - 1]) * inv2Step;
+        grads[c][k] = gVal;
+        const absG = Math.abs(gVal);
+        if (absG > maxAbs) {
+          maxAbs = absG;
+          bestC = c;
+        }
+      }
+      energy[k] = maxAbs;
+      domChan[k] = bestC;
+    }
+
+    // Collect up to top-3 proximity-weighted local maxima along the normal profile.
+    const peaks: ColorPeak[] = [];
+    for (let k = 2; k < profileLen - 2; k++) {
+      const mag = energy[k];
+      if (mag <= minGrad || mag < energy[k - 1] || mag < energy[k + 1]) continue;
+
+      const s = (k - halfSteps - 1) * step;
+      const prox = 1 / (1 + (s / proxScale) * (s / proxScale));
+      const score = mag * prox;
+
+      const c = domChan[k];
+      const gArr = grads[c];
+      const sign = gArr[k] >= 0 ? 1 : -1;
+      const gm = gArr[k - 1] * sign;
+      const g0 = gArr[k] * sign;
+      const gp = gArr[k + 1] * sign;
+      const denom = gm - 2 * g0 + gp;
+      const sub =
+        Math.abs(denom) > 1e-6 ? Math.max(-0.5, Math.min(0.5, (0.5 * (gm - gp)) / denom)) : 0;
+      const sStar = (k + sub - halfSteps - 1) * step;
+
+      let dL = grads[3][k];
+      let dA = grads[4][k];
+      let dB = grads[5][k];
+      let dNorm = Math.hypot(dL, dA, dB);
+      if (dNorm < 1e-6) {
+        dL = grads[0][k];
+        dA = grads[1][k];
+        dB = grads[2][k];
+        dNorm = Math.hypot(dL, dA, dB) || 1;
+      }
+
+      peaks.push({
+        x: bx + sStar * nx,
+        y: by + sStar * ny,
+        mag,
+        score,
+        dL: dL / dNorm,
+        dA: dA / dNorm,
+        dB: dB / dNorm,
+      });
+    }
+
+    if (peaks.length > 0) {
+      peaks.sort((a, b) => b.score - a.score);
+      if (peaks.length > 3) peaks.length = 3;
+      stationPeaks.push(peaks);
+    }
+  }
+
+  if (stationPeaks.length < 6) return [];
+
+  // Find dominant Lab transition direction across stations (vector generalization
+  // of signed border polarity consensus: reduces identically to +/- on grayscale).
+  const alignCosThresh = 0.5;
+  const seedStride = Math.max(1, Math.floor(stationPeaks.length / 16));
+  let bestCount = 0;
+  let bestDirL = 1;
+  let bestDirA = 0;
+  let bestDirB = 0;
+
+  for (let i = 0; i < stationPeaks.length; i += seedStride) {
+    const seed = stationPeaks[i][0];
+    let count = 0;
+    for (let j = 0; j < stationPeaks.length; j++) {
+      const p0 = stationPeaks[j][0];
+      if (p0.dL * seed.dL + p0.dA * seed.dA + p0.dB * seed.dB >= alignCosThresh) {
+        count++;
+      }
+    }
+    if (count > bestCount) {
+      bestCount = count;
+      bestDirL = seed.dL;
+      bestDirA = seed.dA;
+      bestDirB = seed.dB;
+    }
+  }
+
+  const useVectorConsensus = bestCount / stationPeaks.length >= 0.62;
+  if (useVectorConsensus) {
+    let sumL = 0;
+    let sumA = 0;
+    let sumB = 0;
+    for (const peaks of stationPeaks) {
+      const p0 = peaks[0];
+      if (p0.dL * bestDirL + p0.dA * bestDirA + p0.dB * bestDirB >= alignCosThresh) {
+        sumL += p0.dL * p0.mag;
+        sumA += p0.dA * p0.mag;
+        sumB += p0.dB * p0.mag;
+      }
+    }
+    const norm = Math.hypot(sumL, sumA, sumB);
+    if (norm > 1e-6) {
+      bestDirL = sumL / norm;
+      bestDirA = sumA / norm;
+      bestDirB = sumB / norm;
+    }
+  }
+
+  const points: WeightedPoint[] = [];
+  for (const peaks of stationPeaks) {
+    if (useVectorConsensus) {
+      let chosen: ColorPeak | null = null;
+      for (const pk of peaks) {
+        if (pk.dL * bestDirL + pk.dA * bestDirA + pk.dB * bestDirB >= alignCosThresh) {
+          chosen = pk;
+          break;
+        }
+      }
+      if (chosen) {
+        points.push({
+          x: chosen.x,
+          y: chosen.y,
+          weight: Math.min(4, Math.sqrt(chosen.mag / 10)),
+        });
+      }
+    } else {
+      const top = peaks[0];
+      points.push({
+        x: top.x,
+        y: top.y,
+        weight: Math.min(4, Math.sqrt(top.mag / 10)),
+      });
+    }
+  }
+
+  return points;
+}
+
+function sampleEdgeGradientPeaks(
+  image: EdgeImageBuffer,
+  width: number,
+  height: number,
+  pA: Point,
+  pB: Point,
+  centroid: Point,
+  searchRadius: number,
+  step: number,
+): WeightedPoint[] {
+  if (image instanceof Uint8ClampedArray) {
+    return sampleEdgeGradientPeaksColor(
+      image,
+      width,
+      height,
+      pA,
+      pB,
+      centroid,
+      searchRadius,
+      step,
+    );
+  }
+  return sampleEdgeGradientPeaksLuma(
+    image,
+    width,
+    height,
+    pA,
+    pB,
+    centroid,
+    searchRadius,
+    step,
+  );
+}
+
 /**
  * Refines rough card corners to sub-pixel precision by fitting Huber-IRLS straight
  * lines strictly along the middle 65% of each edge (avoiding 3.18 mm rounded
  * ID-1 corners) and intersecting adjacent lines to recover sharp virtual corners.
  */
 export function refineCardQuad(
-  luma: Float32Array,
+  image: EdgeImageBuffer,
   width: number,
   height: number,
   roughCorners: Quad,
 ): RefinementResult {
+  const effectiveImage: EdgeImageBuffer =
+    image instanceof Float32Array ? (lumaToRgbaMap.get(image) ?? image) : image;
   const ordered = orderCornersLongEdgeFirst(roughCorners);
   const edgeLens = [
     distance(ordered[0], ordered[1]),
@@ -409,7 +791,16 @@ export function refineCardQuad(
       return { quad: ordered, meanResidualPx: 0, snappedEdges: 0 };
     }
 
-    const pts1 = sampleEdgeGradientPeaks(luma, width, height, pA, pB, centroid, pass1Radius, 0.5);
+    const pts1 = sampleEdgeGradientPeaks(
+      effectiveImage,
+      width,
+      height,
+      pA,
+      pB,
+      centroid,
+      pass1Radius,
+      0.5,
+    );
     const fit1 = fitLineHuberIRLS(pts1, fallbackLine, 0.45);
 
     if (!fit1 || fit1.inlierCount < 6 || angleDiffCos(fit1.line, fallbackLine) < minAngleCos) {
@@ -419,7 +810,16 @@ export function refineCardQuad(
 
     const pA2 = projectPointOntoLine(pA, fit1.line);
     const pB2 = projectPointOntoLine(pB, fit1.line);
-    const pts2 = sampleEdgeGradientPeaks(luma, width, height, pA2, pB2, centroid, pass2Radius, 0.25);
+    const pts2 = sampleEdgeGradientPeaks(
+      effectiveImage,
+      width,
+      height,
+      pA2,
+      pB2,
+      centroid,
+      pass2Radius,
+      0.25,
+    );
     const fit2 = fitLineHuberIRLS(pts2, fit1.line, 0.25);
 
     const bestFit =

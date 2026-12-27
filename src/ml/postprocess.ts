@@ -1,11 +1,11 @@
 import { extractQuadFromMask, type MaskQuadExtraction } from '../geometry/quad';
-import type { LetterboxMeta } from './preprocess';
+import { MODEL_INPUT_SIZE, type LetterboxMeta } from './preprocess';
 
-const NUM_CLASSES = 5;
-const NUM_MASK_COEFFS = 32;
-const NUM_ANCHORS = 4725;
-const PROTO_SIZE = 120;
-const PROTO_PLANE = PROTO_SIZE * PROTO_SIZE;
+export const NUM_CLASSES = 5;
+export const NUM_MASK_COEFFS = 32;
+export const NUM_OUTPUT0_CHANNELS = 4 + NUM_CLASSES + NUM_MASK_COEFFS; // 41
+export const NUM_ANCHORS = 8400; // 80^2 + 40^2 + 20^2 for 640x640
+export const PROTO_SIZE = 160; // stride-4 mask prototypes for 640x640
 
 export interface DetectionCandidate {
   score: number;
@@ -36,7 +36,8 @@ function boxIoU(a: DetectionCandidate, b: DetectionCandidate): number {
 }
 
 /**
- * Decodes output0 [1, 41, 4725] (already-sigmoid class probs in channels 4..8)
+ * Decodes output0 [1, 41, 8400] (already-sigmoid class probs in channels 4..8),
+ * rescales [0, 1] normalized LiteRT box coordinates to letterbox pixel space,
  * and applies class-agnostic NMS.
  */
 export function decodeDetections(
@@ -44,22 +45,34 @@ export function decodeDetections(
   meta: LetterboxMeta,
   confThreshold = 0.2,
   iouThreshold = 0.45,
-  maxCandidates = 3,
+  maxCandidates = 5,
 ): DetectionCandidate[] {
+  const numAnchors = Math.floor(output0.length / NUM_OUTPUT0_CHANNELS);
+  if (numAnchors <= 0) return [];
+
   const raw: DetectionCandidate[] = [];
 
-  for (let a = 0; a < NUM_ANCHORS; a++) {
+  for (let a = 0; a < numAnchors; a++) {
     let bestScore = 0;
     for (let c = 0; c < NUM_CLASSES; c++) {
-      const prob = output0[(4 + c) * NUM_ANCHORS + a];
+      const prob = output0[(4 + c) * numAnchors + a];
       if (prob > bestScore) bestScore = prob;
     }
     if (bestScore < confThreshold) continue;
 
-    const cx = output0[a];
-    const cy = output0[NUM_ANCHORS + a];
-    const w = output0[2 * NUM_ANCHORS + a];
-    const h = output0[3 * NUM_ANCHORS + a];
+    let cx = output0[a];
+    let cy = output0[numAnchors + a];
+    let w = output0[2 * numAnchors + a];
+    let h = output0[3 * numAnchors + a];
+
+    // LiteRT exports normalize box channels (cx, cy, w, h) to [0, 1]; rescale to input pixels.
+    if (w <= 2 && h <= 2) {
+      cx *= MODEL_INPUT_SIZE;
+      cy *= MODEL_INPUT_SIZE;
+      w *= MODEL_INPUT_SIZE;
+      h *= MODEL_INPUT_SIZE;
+    }
+
     if (w <= 1 || h <= 1) continue;
 
     const lx1 = cx - 0.5 * w;
@@ -75,7 +88,7 @@ export function decodeDetections(
 
     const coeffs = new Float32Array(NUM_MASK_COEFFS);
     for (let k = 0; k < NUM_MASK_COEFFS; k++) {
-      coeffs[k] = output0[(9 + k) * NUM_ANCHORS + a];
+      coeffs[k] = output0[(9 + k) * numAnchors + a];
     }
 
     raw.push({ score: bestScore, lx1, ly1, lx2, ly2, x1, y1, x2, y2, coeffs });
@@ -102,7 +115,7 @@ export function decodeDetections(
 }
 
 /**
- * Decodes output1 [1, 32, 120, 120] stride-4 mask prototypes bbox-locally via
+ * Decodes output1 [1, 32, 160, 160] stride-4 mask prototypes bbox-locally via
  * continuous letterbox coordinate mapping and extracts the rough 4-corner quad.
  */
 export function decodeCandidateMaskQuad(
@@ -110,10 +123,17 @@ export function decodeCandidateMaskQuad(
   output1: Float32Array,
   meta: LetterboxMeta,
 ): MaskQuadExtraction | null {
-  const px0 = Math.max(0, Math.floor(cand.lx1 / 4) - 1);
-  const py0 = Math.max(0, Math.floor(cand.ly1 / 4) - 1);
-  const px1 = Math.min(PROTO_SIZE - 1, Math.ceil(cand.lx2 / 4) + 1);
-  const py1 = Math.min(PROTO_SIZE - 1, Math.ceil(cand.ly2 / 4) + 1);
+  const protoPlane = Math.floor(output1.length / NUM_MASK_COEFFS);
+  const protoSize = Math.round(Math.sqrt(protoPlane));
+  if (protoSize <= 1 || protoSize * protoSize !== protoPlane) return null;
+
+  const stride = MODEL_INPUT_SIZE / protoSize;
+  const invStride = 1 / stride;
+
+  const px0 = Math.max(0, Math.floor(cand.lx1 * invStride) - 1);
+  const py0 = Math.max(0, Math.floor(cand.ly1 * invStride) - 1);
+  const px1 = Math.min(protoSize - 1, Math.ceil(cand.lx2 * invStride) + 1);
+  const py1 = Math.min(protoSize - 1, Math.ceil(cand.ly2 * invStride) + 1);
   const pw = px1 - px0 + 1;
   const ph = py1 - py0 + 1;
   if (pw <= 1 || ph <= 1) return null;
@@ -123,10 +143,10 @@ export function decodeCandidateMaskQuad(
 
   for (let k = 0; k < NUM_MASK_COEFFS; k++) {
     const ck = coeffs[k];
-    const protoOffset = k * PROTO_PLANE;
+    const protoOffset = k * protoPlane;
     for (let ly = 0; ly < ph; ly++) {
       const py = py0 + ly;
-      const srcRow = protoOffset + py * PROTO_SIZE + px0;
+      const srcRow = protoOffset + py * protoSize + px0;
       const dstRow = ly * pw;
       for (let lx = 0; lx < pw; lx++) {
         logits[dstRow + lx] += ck * output1[srcRow + lx];
@@ -147,13 +167,13 @@ export function decodeCandidateMaskQuad(
   const maskH = Math.ceil(bh / step);
   const mask = new Uint8Array(maskW * maskH);
 
-  const scaleOver4 = meta.scale * 0.25;
-  const padLeftTerm = meta.padLeft * 0.25 - 0.5;
-  const padTopTerm = meta.padTop * 0.25 - 0.5;
+  const scaleOverStride = meta.scale * invStride;
+  const padLeftTerm = meta.padLeft * invStride - 0.5;
+  const padTopTerm = meta.padTop * invStride - 0.5;
 
   for (let my = 0; my < maskH; my++) {
     const y = iy0 + my * step;
-    const fy = Math.max(py0, Math.min(py1 - 1e-4, y * scaleOver4 + padTopTerm)) - py0;
+    const fy = Math.max(py0, Math.min(py1 - 1e-4, y * scaleOverStride + padTopTerm)) - py0;
     const y0 = Math.floor(fy);
     const y1 = Math.min(ph - 1, y0 + 1);
     const wy = fy - y0;
@@ -163,7 +183,7 @@ export function decodeCandidateMaskQuad(
 
     for (let mx = 0; mx < maskW; mx++) {
       const x = ix0 + mx * step;
-      const fx = Math.max(px0, Math.min(px1 - 1e-4, x * scaleOver4 + padLeftTerm)) - px0;
+      const fx = Math.max(px0, Math.min(px1 - 1e-4, x * scaleOverStride + padLeftTerm)) - px0;
       const x0 = Math.floor(fx);
       const x1 = Math.min(pw - 1, x0 + 1);
       const wx = fx - x0;

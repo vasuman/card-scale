@@ -1,4 +1,4 @@
-export const MODEL_INPUT_SIZE = 480;
+export const MODEL_INPUT_SIZE = 640;
 
 export interface LetterboxMeta {
   scale: number;

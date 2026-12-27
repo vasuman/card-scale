@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import type { LoadedPhoto } from './components/imageLoader';
 import { StartScreen } from './components/StartScreen';
+import { UltrawideHint } from './components/UltrawideHint';
 import { Workspace } from './components/Workspace';
 
 export function App() {
@@ -10,5 +11,10 @@ export function App() {
     return <StartScreen onPhotoLoaded={setPhoto} />;
   }
 
-  return <Workspace photo={photo} onResetPhoto={() => setPhoto(null)} />;
+  return (
+    <>
+      <Workspace photo={photo} onResetPhoto={() => setPhoto(null)} />
+      <UltrawideHint photo={photo} />
+    </>
+  );
 }

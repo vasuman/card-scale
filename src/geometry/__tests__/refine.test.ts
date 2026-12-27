@@ -8,7 +8,7 @@ import {
   measureSegmentMm,
   projectPoint,
 } from '../homography';
-import { refineCardQuad } from '../refine';
+import { extractLuma, refineCardQuad } from '../refine';
 import type { Quad } from '../types';
 
 /**
@@ -79,6 +79,70 @@ function renderSyntheticRoundedCard(
     }
   }
   return luma;
+}
+
+/**
+ * Renders a perspective-projected anti-aliased rounded-corner ID-1 card onto
+ * a packed RGBA buffer with arbitrary foreground/background RGB colors and an
+ * optional high-contrast interior stripe near the top edge.
+ */
+function renderSyntheticColoredCardRgba(
+  width: number,
+  height: number,
+  trueCornersPx: Quad,
+  cardRgb: readonly [number, number, number],
+  bgRgb: readonly [number, number, number],
+  withInteriorStripe = false,
+): Uint8ClampedArray {
+  const cardWorld: Quad = [
+    { x: 0, y: 0 },
+    { x: ID1_WIDTH_MM, y: 0 },
+    { x: ID1_WIDTH_MM, y: ID1_HEIGHT_MM },
+    { x: 0, y: ID1_HEIGHT_MM },
+  ];
+  const pxToMm = computeHomography(trueCornersPx, cardWorld);
+  const rgba = new Uint8ClampedArray(width * height * 4);
+
+  const sub = 4;
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      let inside = 0;
+      let stripe = 0;
+      for (let sy = 0; sy < sub; sy++) {
+        for (let sx = 0; sx < sub; sx++) {
+          const pMm = projectPoint(pxToMm, {
+            x: x + (sx + 0.5) / sub - 0.5,
+            y: y + (sy + 0.5) / sub - 0.5,
+          });
+          if (pMm && roundedId1SdfMm(pMm.x, pMm.y) <= 0) {
+            inside++;
+            if (withInteriorStripe && pMm.y > 4.2 && pMm.y < 7.2 && pMm.x > 8 && pMm.x < 78) {
+              stripe++;
+            }
+          }
+        }
+      }
+      const coverage = inside / (sub * sub);
+      const stripeCov = stripe / (sub * sub);
+
+      let r = bgRgb[0] * (1 - coverage) + cardRgb[0] * coverage;
+      let g = bgRgb[1] * (1 - coverage) + cardRgb[1] * coverage;
+      let b = bgRgb[2] * (1 - coverage) + cardRgb[2] * coverage;
+
+      if (stripeCov > 0) {
+        r = r * (1 - stripeCov) + 240 * stripeCov;
+        g = g * (1 - stripeCov) + 240 * stripeCov;
+        b = b * (1 - stripeCov) + 240 * stripeCov;
+      }
+
+      const idx = (y * width + x) * 4;
+      rgba[idx] = Math.round(r);
+      rgba[idx + 1] = Math.round(g);
+      rgba[idx + 2] = Math.round(b);
+      rgba[idx + 3] = 255;
+    }
+  }
+  return rgba;
 }
 
 describe('middle-65% Huber-IRLS straight-edge refinement', () => {
@@ -161,6 +225,87 @@ describe('middle-65% Huber-IRLS straight-edge refinement', () => {
         refined.quad[i].y - trueCorners[i].y,
       );
       expect(errPx).toBeLessThan(0.5);
+    }
+  });
+
+  it('snaps an isoluminant dark-blue card on a matching-luma dark desk using RGB/Lab gradients', () => {
+    const width = 480;
+    const height = 360;
+    const trueCorners: Quad = [
+      { x: 112.4, y: 94.2 },
+      { x: 342.8, y: 86.5 },
+      { x: 368.1, y: 232.6 },
+      { x: 96.7, y: 244.8 },
+    ];
+
+    // Dark navy card (luma = 45.9) on warm charcoal desk (luma = 45.9): ~0 luma contrast!
+    const cardRgb = [26, 44, 124] as const;
+    const bgRgb = [56, 44, 36] as const;
+    const rgba = renderSyntheticColoredCardRgba(width, height, trueCorners, cardRgb, bgRgb);
+    const luma = extractLuma(rgba, width, height);
+
+    const roughCorners: Quad = [
+      { x: trueCorners[0].x + 4.2, y: trueCorners[0].y + 3.6 },
+      { x: trueCorners[1].x - 4.0, y: trueCorners[1].y + 3.1 },
+      { x: trueCorners[2].x - 4.5, y: trueCorners[2].y - 3.4 },
+      { x: trueCorners[3].x + 3.9, y: trueCorners[3].y - 3.8 },
+    ];
+
+    // Luma-only refinement is blind on an isoluminant boundary.
+    const lumaOnly = refineCardQuad(luma, width, height, roughCorners);
+    expect(lumaOnly.snappedEdges).toBe(0);
+
+    // Max-channel RGB/Lab refinement locks all 4 edges cleanly to sub-pixel precision.
+    const colorRefined = refineCardQuad(rgba, width, height, roughCorners);
+    expect(colorRefined.snappedEdges).toBe(4);
+    expect(colorRefined.meanResidualPx).toBeLessThan(0.25);
+
+    for (let i = 0; i < 4; i++) {
+      const errPx = Math.hypot(
+        colorRefined.quad[i].x - trueCorners[i].x,
+        colorRefined.quad[i].y - trueCorners[i].y,
+      );
+      expect(errPx).toBeLessThan(0.45);
+    }
+
+    const trueCal = createCardCalibration(trueCorners)!;
+    const refinedCal = createCardCalibration(colorRefined.quad)!;
+    const segA = projectPoint(trueCal.mmToPx, { x: -15, y: 70 })!;
+    const segB = projectPoint(trueCal.mmToPx, { x: 105, y: 70 })!;
+    const measuredMm = measureSegmentMm(refinedCal, segA, segB)!;
+    expect(Math.abs(measuredMm - 120) / 120).toBeLessThan(0.003);
+  });
+
+  it('snaps a crimson card on an isoluminant dark-green surface while rejecting interior stripes', () => {
+    const width = 480;
+    const height = 360;
+    const trueCorners: Quad = [
+      { x: 120.2, y: 98.4 },
+      { x: 344.6, y: 95.1 },
+      { x: 358.9, y: 236.7 },
+      { x: 108.5, y: 241.3 },
+    ];
+
+    // Crimson red (luma = 56.4) on dark green (luma = 56.5) with a bright interior stripe.
+    const cardRgb = [152, 30, 36] as const;
+    const bgRgb = [34, 65, 38] as const;
+    const rgba = renderSyntheticColoredCardRgba(width, height, trueCorners, cardRgb, bgRgb, true);
+
+    const roughCorners: Quad = [
+      { x: trueCorners[0].x + 2.5, y: trueCorners[0].y - 2.2 },
+      { x: trueCorners[1].x - 2.4, y: trueCorners[1].y - 2.0 },
+      { x: trueCorners[2].x - 2.6, y: trueCorners[2].y + 2.3 },
+      { x: trueCorners[3].x + 2.3, y: trueCorners[3].y + 2.1 },
+    ];
+
+    const refined = refineCardQuad(rgba, width, height, roughCorners);
+    expect(refined.snappedEdges).toBe(4);
+    for (let i = 0; i < 4; i++) {
+      const errPx = Math.hypot(
+        refined.quad[i].x - trueCorners[i].x,
+        refined.quad[i].y - trueCorners[i].y,
+      );
+      expect(errPx).toBeLessThan(0.6);
     }
   });
 });
