@@ -10,7 +10,6 @@ import {
 } from '../geometry/edgeSnap';
 import {
   createCardCalibration,
-  createDefaultCenteredQuad,
   distance,
   isConvexQuad,
   measureSegmentMm,
@@ -18,7 +17,19 @@ import {
 } from '../geometry/homography';
 import { refineCardQuad } from '../geometry/refine';
 import { formatDistance, type Measurement, type Point, type Quad, type Unit } from '../geometry/types';
-import { detectCardInCanvas } from '../ml/cardDetector';
+import { detectCardInCanvas, isCardDetectorReady } from '../ml/cardDetector';
+import {
+  applyDetectionFallback,
+  applyDetectionStage,
+  applyDetectionSuccess,
+  applyManualQuadEdit,
+  applyResnapResult,
+  createInitialDetectionState,
+  getCardStatusCopy,
+  getDetectingCopy,
+  isDetectingPhase,
+  type CardDetectionState,
+} from './cardDetectionState';
 import type { LoadedPhoto } from './imageLoader';
 import { Loupe } from './Loupe';
 import { MeasurementDrawer } from './MeasurementDrawer';
@@ -143,16 +154,18 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
   const [view, setView] = useState<ViewTransform>({ scale: 1, tx: 0, ty: 0 });
   const fitScaleRef = useRef(1);
 
-  const [detecting, setDetecting] = useState(true);
-  const [autoFound, setAutoFound] = useState(false);
+  const [detection, setDetection] = useState<CardDetectionState>(() =>
+    createInitialDetectionState(isCardDetectorReady()),
+  );
   const [mode, setMode] = useState<Mode>('card');
   const [measureTool, setMeasureTool] = useState<MeasureTool>('points');
   const [snapEnabled, setSnapEnabled] = useState(true);
   const [unit, setUnit] = useState<Unit>('cm');
-  const [quad, setQuad] = useState<Quad>(() =>
-    createDefaultCenteredQuad(photo.width, photo.height),
-  );
   const [resnapFeedback, setResnapFeedback] = useState<string | null>(null);
+  const resnapTimeoutRef = useRef<number | null>(null);
+
+  const quad = detection.quad;
+  const detecting = isDetectingPhase(detection.phase);
 
   const [measurements, setMeasurements] = useState<Measurement[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -171,11 +184,11 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
   const dragRef = useRef<DragAction | null>(null);
   const spacePressedRef = useRef(false);
 
-  const calibration = useMemo(() => createCardCalibration(quad), [quad]);
+  const calibration = useMemo(() => (quad ? createCardCalibration(quad) : null), [quad]);
 
   const edgeIndex = useMemo(() => buildEdgeSnapIndex(photo.canvas), [photo]);
   const objectEdges = useMemo(
-    () => getObjectEdgeLines(edgeIndex, quad),
+    () => (quad ? getObjectEdgeLines(edgeIndex, quad) : []),
     [edgeIndex, quad],
   );
 
@@ -228,8 +241,11 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
   // Run automatic card detection on photo load.
   useEffect(() => {
     let cancelled = false;
-    setDetecting(true);
-    setAutoFound(false);
+    if (resnapTimeoutRef.current !== null) {
+      window.clearTimeout(resnapTimeoutRef.current);
+      resnapTimeoutRef.current = null;
+    }
+    setDetection(createInitialDetectionState(isCardDetectorReady()));
     setMode('card');
     setMeasurements([]);
     setSelectedId(null);
@@ -237,30 +253,34 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
     setAimState(null);
     setHoverPoint(null);
     setPreviewEdge(null);
+    setLoupe(null);
     setResnapFeedback(null);
 
-    detectCardInCanvas(photo.canvas, photo.luma)
+    detectCardInCanvas(photo.canvas, photo.luma, undefined, {
+      onStage: (stage) => {
+        if (cancelled) return;
+        setDetection((prev) => applyDetectionStage(prev, stage));
+      },
+    })
       .then((res) => {
         if (cancelled) return;
         if (res.found && res.quad) {
-          setQuad(res.quad);
-          setAutoFound(true);
+          setDetection(applyDetectionSuccess(res.quad));
         } else {
-          setQuad(createDefaultCenteredQuad(photo.width, photo.height));
-          setAutoFound(false);
+          setDetection(applyDetectionFallback(photo.width, photo.height));
         }
       })
       .catch(() => {
         if (cancelled) return;
-        setQuad(createDefaultCenteredQuad(photo.width, photo.height));
-        setAutoFound(false);
-      })
-      .finally(() => {
-        if (!cancelled) setDetecting(false);
+        setDetection(applyDetectionFallback(photo.width, photo.height));
       });
 
     return () => {
       cancelled = true;
+      if (resnapTimeoutRef.current !== null) {
+        window.clearTimeout(resnapTimeoutRef.current);
+        resnapTimeoutRef.current = null;
+      }
     };
   }, [photo]);
 
@@ -352,15 +372,21 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
   }, [zoomAt]);
 
   const handleResnap = () => {
+    if (!quad || detecting) return;
     const res = refineCardQuad(photo.luma, photo.width, photo.height, quad);
-    setQuad(res.quad);
+    setDetection((prev) => applyResnapResult(prev, res.quad, res.snappedEdges));
     if (res.snappedEdges > 0) {
       setResnapFeedback('Edges aligned');
-      setAutoFound(true);
     } else {
       setResnapFeedback('No clearer edges nearby');
     }
-    window.setTimeout(() => setResnapFeedback(null), 1800);
+    if (resnapTimeoutRef.current !== null) {
+      window.clearTimeout(resnapTimeoutRef.current);
+    }
+    resnapTimeoutRef.current = window.setTimeout(() => {
+      resnapTimeoutRef.current = null;
+      setResnapFeedback(null);
+    }, 1800);
   };
 
   // Render full stage canvas (photo + card quad + edge hints + measurement overlays).
@@ -394,54 +420,56 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
       photo.height * view.scale,
     );
 
-    const screenQuad = quad.map(toScreen);
+    // Draw card outline only after detection resolves with a quad
+    if (quad) {
+      const screenQuad = quad.map(toScreen);
 
-    // Draw card outline
-    ctx.save();
-    ctx.beginPath();
-    ctx.moveTo(screenQuad[0].x, screenQuad[0].y);
-    for (let i = 1; i < 4; i++) ctx.lineTo(screenQuad[i].x, screenQuad[i].y);
-    ctx.closePath();
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(screenQuad[0].x, screenQuad[0].y);
+      for (let i = 1; i < 4; i++) ctx.lineTo(screenQuad[i].x, screenQuad[i].y);
+      ctx.closePath();
 
-    if (mode === 'card') {
-      ctx.fillStyle = 'rgba(255, 255, 255, 0.1)';
-      ctx.fill();
-      ctx.lineWidth = 4;
-      ctx.strokeStyle = 'rgba(0, 0, 0, 0.65)';
-      ctx.stroke();
-      ctx.lineWidth = 1.8;
-      ctx.strokeStyle = '#ffffff';
-      ctx.stroke();
-
-      for (let i = 0; i < 4; i++) {
-        const pt = screenQuad[i];
-        ctx.beginPath();
-        ctx.arc(pt.x, pt.y, 7, 0, Math.PI * 2);
-        ctx.fillStyle = 'rgba(17, 17, 17, 0.55)';
+      if (mode === 'card') {
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.1)';
         ctx.fill();
-        ctx.lineWidth = 3;
-        ctx.strokeStyle = 'rgba(0, 0, 0, 0.7)';
+        ctx.lineWidth = 4;
+        ctx.strokeStyle = 'rgba(0, 0, 0, 0.65)';
         ctx.stroke();
-        ctx.lineWidth = 1.6;
+        ctx.lineWidth = 1.8;
         ctx.strokeStyle = '#ffffff';
         ctx.stroke();
 
-        ctx.beginPath();
-        ctx.arc(pt.x, pt.y, 1.8, 0, Math.PI * 2);
-        ctx.fillStyle = '#ffffff';
-        ctx.fill();
+        for (let i = 0; i < 4; i++) {
+          const pt = screenQuad[i];
+          ctx.beginPath();
+          ctx.arc(pt.x, pt.y, 7, 0, Math.PI * 2);
+          ctx.fillStyle = 'rgba(17, 17, 17, 0.55)';
+          ctx.fill();
+          ctx.lineWidth = 3;
+          ctx.strokeStyle = 'rgba(0, 0, 0, 0.7)';
+          ctx.stroke();
+          ctx.lineWidth = 1.6;
+          ctx.strokeStyle = '#ffffff';
+          ctx.stroke();
+
+          ctx.beginPath();
+          ctx.arc(pt.x, pt.y, 1.8, 0, Math.PI * 2);
+          ctx.fillStyle = '#ffffff';
+          ctx.fill();
+        }
+      } else {
+        ctx.setLineDash([5, 5]);
+        ctx.lineWidth = 2.5;
+        ctx.strokeStyle = 'rgba(0, 0, 0, 0.45)';
+        ctx.stroke();
+        ctx.lineWidth = 1.25;
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.8)';
+        ctx.stroke();
+        ctx.setLineDash([]);
       }
-    } else {
-      ctx.setLineDash([5, 5]);
-      ctx.lineWidth = 2.5;
-      ctx.strokeStyle = 'rgba(0, 0, 0, 0.45)';
-      ctx.stroke();
-      ctx.lineWidth = 1.25;
-      ctx.strokeStyle = 'rgba(255, 255, 255, 0.8)';
-      ctx.stroke();
-      ctx.setLineDash([]);
+      ctx.restore();
     }
-    ctx.restore();
 
     // Subtle hints of tappable straight object edges in Auto-edge mode
     if (mode === 'measure' && measureTool === 'edges') {
@@ -722,24 +750,26 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
     }
 
     if (mode === 'card') {
-      let bestCorner = -1;
-      let bestDist = hitRadius;
-      for (let i = 0; i < 4; i++) {
-        const d = distance(local, toScreen(quad[i]));
-        if (d < bestDist) {
-          bestDist = d;
-          bestCorner = i;
+      if (quad && !detecting) {
+        let bestCorner = -1;
+        let bestDist = hitRadius;
+        for (let i = 0; i < 4; i++) {
+          const d = distance(local, toScreen(quad[i]));
+          if (d < bestDist) {
+            bestDist = d;
+            bestCorner = i;
+          }
         }
-      }
 
-      if (bestCorner >= 0) {
-        dragRef.current = { type: 'corner', index: bestCorner };
-        setLoupe({
-          imagePoint: quad[bestCorner],
-          clientPoint: { x: e.clientX, y: e.clientY },
-          isTouch,
-        });
-        return;
+        if (bestCorner >= 0) {
+          dragRef.current = { type: 'corner', index: bestCorner };
+          setLoupe({
+            imagePoint: quad[bestCorner],
+            clientPoint: { x: e.clientX, y: e.clientY },
+            isTouch,
+          });
+          return;
+        }
       }
 
       dragRef.current = {
@@ -909,11 +939,12 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
     const isTouch = e.pointerType === 'touch';
 
     if (drag.type === 'corner') {
+      if (!quad) return;
       const nextImg = clampPoint(toImage(local), photo.width, photo.height);
       const nextQuad: Quad = [quad[0], quad[1], quad[2], quad[3]];
       nextQuad[drag.index] = nextImg;
       if (isConvexQuad(nextQuad)) {
-        setQuad(nextQuad);
+        setDetection((prev) => applyManualQuadEdit(prev, nextQuad));
         setLoupe({
           imagePoint: nextImg,
           clientPoint: { x: e.clientX, y: e.clientY },
@@ -1029,7 +1060,9 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
     }
 
     if (drag.type === 'corner') {
-      setQuad((prev) => orderCornersLongEdgeFirst(prev));
+      setDetection((prev) =>
+        prev.quad ? applyManualQuadEdit(prev, orderCornersLongEdgeFirst(prev.quad)) : prev,
+      );
       return;
     }
 
@@ -1060,6 +1093,7 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
   };
 
   const handleSaveImage = () => {
+    if (!quad) return;
     const out = document.createElement('canvas');
     out.width = photo.width;
     out.height = photo.height;
@@ -1146,22 +1180,24 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
     }, 'image/png');
   };
 
-  const statusMessage = detecting
-    ? 'Finding card…'
-    : resnapFeedback
-      ? resnapFeedback
-      : mode === 'card'
-        ? autoFound
-          ? 'Card locked — drag corners to fine-tune'
-          : 'Align the four corners with your card'
+  const statusMessage =
+    mode === 'card'
+      ? getCardStatusCopy(detection.phase, resnapFeedback)
+      : resnapFeedback
+        ? resnapFeedback
         : measureTool === 'edges'
           ? 'Tap any straight edge to measure'
           : draftStart
             ? 'Press and drag to place the second point'
             : 'Press and drag to aim the first point';
 
+  const detectingCopy =
+    detection.phase === 'loading' || detection.phase === 'detecting'
+      ? getDetectingCopy(detection.phase)
+      : null;
+
   return (
-    <div className="workspace">
+    <div className="workspace" data-detection-phase={detection.phase}>
       <header className="topbar">
         <button type="button" className="btn-ghost" onClick={onResetPhoto}>
           New photo
@@ -1189,7 +1225,7 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
             role="tab"
             aria-selected={mode === 'measure'}
             className={`seg-btn ${mode === 'measure' ? 'active' : ''}`}
-            disabled={!calibration}
+            disabled={detecting || !calibration}
             onClick={() => {
               setMode('measure');
               setResnapFeedback(null);
@@ -1228,68 +1264,93 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
           }}
         />
 
-        <div className="stage-hud-top">
-          <div className="hud-row">
-            <div className="status-pill" role="status" aria-live="polite">
-              {detecting ? <span className="spinner-dot" aria-hidden="true" /> : null}
-              <span>{statusMessage}</span>
+        {detectingCopy ? (
+          <div className="detect-overlay" aria-live="polite" role="status">
+            <div className="detect-scan-beam" aria-hidden="true" />
+            <div className="detect-pill">
+              <span className="detect-spinner" aria-hidden="true" />
+              <div className="detect-copy">
+                <span className="detect-title">{detectingCopy.title}</span>
+                <span className="detect-subtitle">{detectingCopy.subtitle}</span>
+              </div>
             </div>
-            {mode === 'measure' && draftStart ? (
-              <button
-                type="button"
-                className="hud-chip"
-                onClick={() => {
-                  setDraftStart(null);
-                  setAimState(null);
-                  setHoverPoint(null);
-                }}
-              >
-                Cancel
-              </button>
-            ) : null}
           </div>
+        ) : null}
 
-          {mode === 'measure' ? (
-            <div className="measure-controls" role="toolbar" aria-label="Measurement tools">
-              <div className="segmented segmented-hud" role="group" aria-label="Tool">
+        {!detecting ? (
+          <div className="stage-hud-top">
+            <div className="hud-row">
+              <div
+                className={`status-pill ${
+                  mode === 'card' && detection.phase === 'not-found' && !resnapFeedback
+                    ? 'is-fallback'
+                    : ''
+                }`}
+                role="status"
+                aria-live="polite"
+              >
+                {mode === 'card' && detection.phase === 'not-found' && !resnapFeedback ? (
+                  <span className="status-dot-fallback" aria-hidden="true" />
+                ) : null}
+                <span>{statusMessage}</span>
+              </div>
+              {mode === 'measure' && draftStart ? (
                 <button
                   type="button"
-                  className={`seg-btn ${measureTool === 'points' ? 'active' : ''}`}
-                  aria-pressed={measureTool === 'points'}
+                  className="hud-chip"
                   onClick={() => {
-                    setMeasureTool('points');
-                    setPreviewEdge(null);
-                  }}
-                >
-                  Points
-                </button>
-                <button
-                  type="button"
-                  className={`seg-btn ${measureTool === 'edges' ? 'active' : ''}`}
-                  aria-pressed={measureTool === 'edges'}
-                  onClick={() => {
-                    setMeasureTool('edges');
                     setDraftStart(null);
                     setAimState(null);
                     setHoverPoint(null);
                   }}
                 >
-                  Edges
+                  Cancel
+                </button>
+              ) : null}
+            </div>
+
+            {mode === 'measure' ? (
+              <div className="measure-controls" role="toolbar" aria-label="Measurement tools">
+                <div className="segmented segmented-hud" role="group" aria-label="Tool">
+                  <button
+                    type="button"
+                    className={`seg-btn ${measureTool === 'points' ? 'active' : ''}`}
+                    aria-pressed={measureTool === 'points'}
+                    onClick={() => {
+                      setMeasureTool('points');
+                      setPreviewEdge(null);
+                    }}
+                  >
+                    Points
+                  </button>
+                  <button
+                    type="button"
+                    className={`seg-btn ${measureTool === 'edges' ? 'active' : ''}`}
+                    aria-pressed={measureTool === 'edges'}
+                    onClick={() => {
+                      setMeasureTool('edges');
+                      setDraftStart(null);
+                      setAimState(null);
+                      setHoverPoint(null);
+                    }}
+                  >
+                    Edges
+                  </button>
+                </div>
+
+                <button
+                  type="button"
+                  className={`snap-pill ${snapEnabled ? 'active' : ''}`}
+                  aria-pressed={snapEnabled}
+                  onClick={() => setSnapEnabled((v) => !v)}
+                >
+                  <span className="snap-dot" aria-hidden="true" />
+                  <span>Snap</span>
                 </button>
               </div>
-
-              <button
-                type="button"
-                className={`snap-pill ${snapEnabled ? 'active' : ''}`}
-                aria-pressed={snapEnabled}
-                onClick={() => setSnapEnabled((v) => !v)}
-              >
-                <span className="snap-dot" aria-hidden="true" />
-                <span>Snap</span>
-              </button>
-            </div>
-          ) : null}
-        </div>
+            ) : null}
+          </div>
+        ) : null}
 
         <div className="zoom-controls" aria-label="Zoom controls">
           <button
@@ -1337,25 +1398,31 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
 
       {mode === 'card' ? (
         <div className="bottom-bar">
-          <button
-            type="button"
-            className="btn-secondary"
-            onClick={handleResnap}
-            disabled={detecting}
-          >
-            Re-snap edges
-          </button>
-          <button
-            type="button"
-            className="btn-primary"
-            onClick={() => {
-              setMode('measure');
-              setResnapFeedback(null);
-            }}
-            disabled={detecting || !calibration}
-          >
-            Start measuring
-          </button>
+          {detecting ? (
+            <p className="bottom-bar-hint">Looking for your reference card…</p>
+          ) : (
+            <>
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={handleResnap}
+                disabled={!quad}
+              >
+                Re-snap edges
+              </button>
+              <button
+                type="button"
+                className="btn-primary"
+                onClick={() => {
+                  setMode('measure');
+                  setResnapFeedback(null);
+                }}
+                disabled={!calibration}
+              >
+                Start measuring
+              </button>
+            </>
+          )}
         </div>
       ) : (
         <MeasurementDrawer

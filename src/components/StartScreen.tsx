@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { warmupCardDetector } from '../ml/cardDetector';
 import { CameraModal } from './CameraModal';
 import { loadPhotoFromBlob, type LoadedPhoto } from './imageLoader';
 
@@ -55,6 +56,26 @@ export function StartScreen({ onPhotoLoaded }: StartScreenProps) {
     };
     window.addEventListener('paste', onPaste);
     return () => window.removeEventListener('paste', onPaste);
+  }, []);
+
+  // Pre-warm the card detector worker after initial paint so post-photo detection is faster.
+  useEffect(() => {
+    const win = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (handle: number) => void;
+    };
+    if (typeof win.requestIdleCallback === 'function') {
+      const handle = win.requestIdleCallback(() => {
+        void warmupCardDetector();
+      }, { timeout: 1000 });
+      return () => {
+        win.cancelIdleCallback?.(handle);
+      };
+    }
+    const timer = window.setTimeout(() => {
+      void warmupCardDetector();
+    }, 150);
+    return () => window.clearTimeout(timer);
   }, []);
 
   const handleTakePhoto = () => {
