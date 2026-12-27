@@ -11,6 +11,8 @@
     "test:watch": "vitest"
   },
   "dependencies": {
+    "@fontsource-variable/instrument-sans": "^6.0.0",
+    "@fontsource/ibm-plex-mono": "^6.0.1",
     "@litertjs/core": "^2.6.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
