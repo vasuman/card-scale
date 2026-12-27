@@ -14,9 +14,19 @@ import {
   measureSegmentMm,
   orderCornersLongEdgeFirst,
 } from '../geometry/homography';
+import {
+  backprojectPointToCardPlane,
+  createHeightCalibration,
+  estimateVerticalHeightMm,
+  getVerticalRayFromBase,
+  projectHeightAboveBase,
+  projectPointOntoVerticalRay,
+  snapAlongVerticalRay,
+} from '../geometry/height';
 import { refineCardQuad } from '../geometry/refine';
 import { formatDistance, type Measurement, type Point, type Quad, type Unit } from '../geometry/types';
 import { detectCardInCanvas, isCardDetectorReady } from '../ml/cardDetector';
+import { CameraModal, requestTiltSensorPermission } from './CameraModal';
 import {
   applyDetectionFallback,
   applyDetectionStage,
@@ -32,8 +42,10 @@ import {
 import type { LoadedPhoto } from './imageLoader';
 import { Loupe } from './Loupe';
 import {
+  getLoupeSnapRadiusPx,
   readSnapPreference,
   resolveLoupeSnap,
+  shouldApplySnap,
   shouldShowSnapToggle,
   writeSnapPreference,
   type MeasureTool,
@@ -44,6 +56,7 @@ import { MeasurementDrawer } from './MeasurementDrawer';
 interface WorkspaceProps {
   photo: LoadedPhoto;
   onResetPhoto: () => void;
+  onReplacePhoto?: (photo: LoadedPhoto) => void;
 }
 
 interface ViewTransform {
@@ -60,12 +73,14 @@ interface LoupeState {
   label?: string | null;
   snapKind?: SnapKind;
   snapTangent?: Point | null;
+  guideRayDir?: Point | null;
 }
 
 interface AimState {
   point: Point;
   snapKind: SnapKind;
   tangent?: Point;
+  rayDir?: Point;
 }
 
 type DragAction =
@@ -167,9 +182,96 @@ function drawPillLabel(
   ctx.restore();
 }
 
+function drawHeightMeasurement(
+  ctx: CanvasRenderingContext2D,
+  sa: Point,
+  sb: Point,
+  label: string | null,
+  fontSize: number,
+  strokeScale: number,
+  highlighted: boolean,
+  dashed = false,
+) {
+  const dx = sb.x - sa.x;
+  const dy = sb.y - sa.y;
+  const len = Math.hypot(dx, dy);
+  const ux = len > 1e-4 ? dx / len : 0;
+  const uy = len > 1e-4 ? dy / len : -1;
+  const px = -uy;
+  const py = ux;
+  const capHalf = 8 * strokeScale;
+
+  ctx.save();
+  ctx.lineCap = 'round';
+  if (dashed) ctx.setLineDash([6 * strokeScale, 5 * strokeScale]);
+
+  // Main vertical ruler shaft
+  ctx.beginPath();
+  ctx.moveTo(sa.x, sa.y);
+  ctx.lineTo(sb.x, sb.y);
+  ctx.lineWidth = (highlighted ? 5.2 : 4.2) * strokeScale;
+  ctx.strokeStyle = 'rgba(0, 0, 0, 0.78)';
+  ctx.stroke();
+  ctx.lineWidth = (highlighted ? 2.5 : 2) * strokeScale;
+  ctx.strokeStyle = '#7dd3fc';
+  ctx.stroke();
+
+  // Perpendicular end caps at base and top
+  ctx.setLineDash([]);
+  for (const ep of [sa, sb]) {
+    ctx.beginPath();
+    ctx.moveTo(ep.x - px * capHalf, ep.y - py * capHalf);
+    ctx.lineTo(ep.x + px * capHalf, ep.y + py * capHalf);
+    ctx.lineWidth = 4 * strokeScale;
+    ctx.strokeStyle = 'rgba(0, 0, 0, 0.75)';
+    ctx.stroke();
+    ctx.lineWidth = 1.9 * strokeScale;
+    ctx.strokeStyle = '#ffffff';
+    ctx.stroke();
+  }
+
+  // Base anchor ring
+  ctx.beginPath();
+  ctx.arc(sa.x, sa.y, (highlighted ? 7 : 6) * strokeScale, 0, Math.PI * 2);
+  ctx.fillStyle = highlighted ? '#ffffff' : 'rgba(17, 17, 17, 0.9)';
+  ctx.fill();
+  ctx.lineWidth = 2 * strokeScale;
+  ctx.strokeStyle = highlighted ? '#0284c7' : '#7dd3fc';
+  ctx.stroke();
+
+  // Top handle dot
+  ctx.beginPath();
+  ctx.arc(sb.x, sb.y, (highlighted ? 6.5 : 5.5) * strokeScale, 0, Math.PI * 2);
+  ctx.fillStyle = '#7dd3fc';
+  ctx.fill();
+  ctx.lineWidth = 2 * strokeScale;
+  ctx.strokeStyle = '#111111';
+  ctx.stroke();
+  ctx.restore();
+
+  if (label) {
+    const mx = 0.5 * (sa.x + sb.x);
+    const my = 0.5 * (sa.y + sb.y);
+    const fullText = `↑ ${label}`;
+    ctx.save();
+    ctx.font = `600 ${fontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
+    const pillHalfW = ctx.measureText(fullText).width * 0.5 + fontSize * 0.65;
+    ctx.restore();
+    // Offset pill horizontally to the side of the vertical bar with clear breathing room
+    let ox = px;
+    let oy = py;
+    if (ox < 0) {
+      ox = -ox;
+      oy = -oy;
+    }
+    const offset = pillHalfW + 14 * strokeScale;
+    drawPillLabel(ctx, fullText, mx + ox * offset, my + oy * offset, fontSize, highlighted);
+  }
+}
+
 let nextMeasurementId = 1;
 
-export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
+export function Workspace({ photo, onResetPhoto, onReplacePhoto }: WorkspaceProps) {
   const stageRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
@@ -185,7 +287,13 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
   const [snapEnabled, setSnapEnabled] = useState<boolean>(() => readSnapPreference());
   const [unit, setUnit] = useState<Unit>('cm');
   const [resnapFeedback, setResnapFeedback] = useState<string | null>(null);
+  const [heightNoticeCollapsed, setHeightNoticeCollapsed] = useState(false);
+  const [tiltCameraOpen, setTiltCameraOpen] = useState(false);
   const resnapTimeoutRef = useRef<number | null>(null);
+
+  const hasWebCamera =
+    typeof navigator !== 'undefined' &&
+    typeof navigator.mediaDevices?.getUserMedia === 'function';
 
   const quad = detection.quad;
   const detecting = isDetectingPhase(detection.phase);
@@ -211,6 +319,20 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
 
   const calibration = useMemo(() => (quad ? createCardCalibration(quad) : null), [quad]);
 
+  const heightCalibration = useMemo(
+    () =>
+      calibration
+        ? createHeightCalibration(
+            calibration,
+            photo.width,
+            photo.height,
+            photo.exif,
+            photo.capturedGravity,
+          )
+        : null,
+    [calibration, photo],
+  );
+
   const edgeIndex = useMemo(() => buildEdgeSnapIndex(photo.canvas), [photo]);
   const objectEdges = useMemo(
     () => (quad ? getObjectEdgeLines(edgeIndex, quad) : []),
@@ -221,10 +343,17 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
     const map = new Map<string, number | null>();
     if (!calibration) return map;
     for (const m of measurements) {
-      map.set(m.id, measureSegmentMm(calibration, m.a, m.b));
+      if (m.kind === 'height') {
+        map.set(
+          m.id,
+          heightCalibration ? estimateVerticalHeightMm(heightCalibration, m.a, m.b) : null,
+        );
+      } else {
+        map.set(m.id, measureSegmentMm(calibration, m.a, m.b));
+      }
     }
     return map;
-  }, [calibration, measurements]);
+  }, [calibration, heightCalibration, measurements]);
 
   const fitToStage = useCallback(
     (w: number, h: number) => {
@@ -280,6 +409,8 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
     setPreviewEdge(null);
     setLoupe(null);
     setResnapFeedback(null);
+    setHeightNoticeCollapsed(false);
+    setTiltCameraOpen(false);
 
     detectCardInCanvas(photo.canvas, photo.luma, undefined, {
       onStage: (stage) => {
@@ -343,6 +474,26 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
     [snapEnabled, edgeIndex, view.scale, photo.width, photo.height],
   );
 
+  const applyHeightTopSnap = useCallback(
+    (basePx: Point, rawPoint: Point, altKey = false) => {
+      if (!heightCalibration) return null;
+      const proj = projectPointOntoVerticalRay(heightCalibration, basePx, rawPoint);
+      const snapped = snapAlongVerticalRay(
+        photo.rgba,
+        photo.width,
+        photo.height,
+        edgeIndex,
+        heightCalibration,
+        basePx,
+        rawPoint,
+        getLoupeSnapRadiusPx(view.scale),
+        shouldApplySnap(snapEnabled, altKey),
+      );
+      return { projPoint: proj.point, snapped };
+    },
+    [heightCalibration, photo.rgba, photo.width, photo.height, edgeIndex, view.scale, snapEnabled],
+  );
+
   const applyDragSnap = useCallback(
     (
       drag: Extract<DragAction, { type: 'endpoint' | 'place-p1' | 'place-p2' }>,
@@ -351,14 +502,66 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
       isTouch: boolean,
       altKey: boolean,
     ) => {
-      const snapped = applySnap(rawImg, altKey);
       drag.rawPoint = rawImg;
       drag.clientPoint = clientPoint;
       drag.isTouch = isTouch;
 
       if (drag.type === 'endpoint') {
-        let liveLabel: string | null = null;
         const existing = measurementsRef.current.find((m) => m.id === drag.id);
+
+        if (existing?.kind === 'height' && heightCalibration) {
+          if (drag.end === 'b') {
+            const topRes = applyHeightTopSnap(existing.a, rawImg, altKey);
+            if (!topRes) return;
+            const { projPoint, snapped } = topRes;
+            const mm = estimateVerticalHeightMm(heightCalibration, existing.a, snapped.point);
+            const liveLabel = mm !== null ? formatDistance(mm, unit) : null;
+            setMeasurements((prev) =>
+              prev.map((m) => (m.id === drag.id ? { ...m, b: snapped.point } : m)),
+            );
+            setLoupe({
+              imagePoint: projPoint,
+              snappedPoint: snapped.snapped ? snapped.point : null,
+              clientPoint,
+              isTouch,
+              label: liveLabel,
+              snapKind: snapped.kind,
+              snapTangent: snapped.tangent,
+              guideRayDir: snapped.rayDir,
+            });
+            return;
+          }
+
+          // Dragging Base of a height measurement: keep top aligned along the new vertical ray
+          const snappedBase = applySnap(rawImg, altKey);
+          if (!backprojectPointToCardPlane(heightCalibration, snappedBase.point)) return;
+          const prevH = estimateVerticalHeightMm(heightCalibration, existing.a, existing.b);
+          const nextB =
+            (prevH !== null
+              ? projectHeightAboveBase(heightCalibration, snappedBase.point, prevH)
+              : null) ??
+            projectPointOntoVerticalRay(heightCalibration, snappedBase.point, existing.b).point;
+          const mm = estimateVerticalHeightMm(heightCalibration, snappedBase.point, nextB);
+          const liveLabel = mm !== null ? formatDistance(mm, unit) : null;
+          setMeasurements((prev) =>
+            prev.map((m) =>
+              m.id === drag.id ? { ...m, a: snappedBase.point, b: nextB } : m,
+            ),
+          );
+          setLoupe({
+            imagePoint: rawImg,
+            snappedPoint: snappedBase.snapped ? snappedBase.point : null,
+            clientPoint,
+            isTouch,
+            label: liveLabel,
+            snapKind: snappedBase.kind,
+            snapTangent: snappedBase.tangent,
+          });
+          return;
+        }
+
+        const snapped = applySnap(rawImg, altKey);
+        let liveLabel: string | null = null;
         if (existing && calibration) {
           const nextA = drag.end === 'a' ? snapped.point : existing.a;
           const nextB = drag.end === 'b' ? snapped.point : existing.b;
@@ -383,6 +586,32 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
         return;
       }
 
+      if (drag.type === 'place-p2' && measureTool === 'height' && heightCalibration && draftStart) {
+        const topRes = applyHeightTopSnap(draftStart, rawImg, altKey);
+        if (!topRes) return;
+        const { projPoint, snapped } = topRes;
+        drag.currentPoint = snapped.point;
+        setAimState({
+          point: snapped.point,
+          snapKind: snapped.kind,
+          tangent: snapped.tangent,
+          rayDir: snapped.rayDir,
+        });
+        const mm = estimateVerticalHeightMm(heightCalibration, draftStart, snapped.point);
+        setLoupe({
+          imagePoint: projPoint,
+          snappedPoint: snapped.snapped ? snapped.point : null,
+          clientPoint,
+          isTouch,
+          label: mm !== null ? formatDistance(mm, unit) : null,
+          snapKind: snapped.kind,
+          snapTangent: snapped.tangent,
+          guideRayDir: snapped.rayDir,
+        });
+        return;
+      }
+
+      const snapped = applySnap(rawImg, altKey);
       drag.currentPoint = snapped.point;
       setAimState({ point: snapped.point, snapKind: snapped.kind, tangent: snapped.tangent });
 
@@ -402,7 +631,7 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
         snapTangent: snapped.tangent,
       });
     },
-    [applySnap, calibration, draftStart, unit],
+    [applySnap, applyHeightTopSnap, calibration, heightCalibration, measureTool, draftStart, unit],
   );
 
   // Keyboard shortcuts: Escape cancels draft, Delete/Backspace removes selected, Space pans, Alt bypasses snap.
@@ -486,7 +715,7 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
     if (res.snappedEdges > 0) {
       setResnapFeedback('Edges aligned');
     } else {
-      setResnapFeedback('No clearer edges nearby');
+      setResnapFeedback('No clearer edges');
     }
     if (resnapTimeoutRef.current !== null) {
       window.clearTimeout(resnapTimeoutRef.current);
@@ -649,6 +878,19 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
       const isSelected = m.id === selectedId;
       const distMm = distancesMm.get(m.id) ?? null;
 
+      if (m.kind === 'height') {
+        drawHeightMeasurement(
+          ctx,
+          sa,
+          sb,
+          distMm !== null ? formatDistance(distMm, unit) : null,
+          13,
+          1,
+          isSelected,
+        );
+        continue;
+      }
+
       ctx.save();
       ctx.lineCap = 'round';
       ctx.beginPath();
@@ -685,6 +927,87 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
           ny = -ny;
         }
         drawPillLabel(ctx, formatDistance(distMm, unit), mx + nx * 22, my + ny * 22, 13, isSelected);
+      }
+    }
+
+    // Draw active Height vertical guide + live vertical ruler
+    if (mode === 'measure' && measureTool === 'height') {
+      const activeTarget = aimState ?? hoverPoint;
+
+      if (draftStart && heightCalibration) {
+        const sa = toScreen(draftStart);
+        const { dir, maxRayLengthPx } = getVerticalRayFromBase(heightCalibration, draftStart);
+        const rayEndImg = {
+          x: draftStart.x + dir.x * maxRayLengthPx,
+          y: draftStart.y + dir.y * maxRayLengthPx,
+        };
+        const rayEndScreen = toScreen(rayEndImg);
+
+        // Subtle dashed full vertical vanishing ray guide rising from Base
+        ctx.save();
+        ctx.setLineDash([6, 6]);
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(sa.x, sa.y);
+        ctx.lineTo(rayEndScreen.x, rayEndScreen.y);
+        ctx.lineWidth = 3;
+        ctx.strokeStyle = 'rgba(0, 0, 0, 0.45)';
+        ctx.stroke();
+        ctx.lineWidth = 1.4;
+        ctx.strokeStyle = 'rgba(125, 211, 252, 0.85)';
+        ctx.stroke();
+        ctx.restore();
+
+        if (activeTarget) {
+          const sb = toScreen(activeTarget.point);
+          const previewMm = estimateVerticalHeightMm(
+            heightCalibration,
+            draftStart,
+            activeTarget.point,
+          );
+          drawHeightMeasurement(
+            ctx,
+            sa,
+            sb,
+            previewMm !== null ? formatDistance(previewMm, unit) : null,
+            13,
+            1,
+            true,
+            !aimState,
+          );
+        } else {
+          // Committed Base anchor + label
+          ctx.save();
+          ctx.beginPath();
+          ctx.arc(sa.x, sa.y, 7, 0, Math.PI * 2);
+          ctx.fillStyle = '#ffffff';
+          ctx.fill();
+          ctx.lineWidth = 2.2;
+          ctx.strokeStyle = '#0284c7';
+          ctx.stroke();
+          ctx.restore();
+          drawPillLabel(ctx, 'Base', sa.x, sa.y + 22, 11, false);
+        }
+      } else if (aimState) {
+        const sp = toScreen(aimState.point);
+        ctx.save();
+        ctx.beginPath();
+        if (aimState.snapKind === 'corner') {
+          const d = 7.5;
+          ctx.moveTo(sp.x, sp.y - d);
+          ctx.lineTo(sp.x + d, sp.y);
+          ctx.lineTo(sp.x, sp.y + d);
+          ctx.lineTo(sp.x - d, sp.y);
+          ctx.closePath();
+        } else {
+          ctx.arc(sp.x, sp.y, 6.5, 0, Math.PI * 2);
+        }
+        ctx.fillStyle = '#ffffff';
+        ctx.fill();
+        ctx.lineWidth = 2.2;
+        ctx.strokeStyle = '#0284c7';
+        ctx.stroke();
+        ctx.restore();
       }
     }
 
@@ -809,6 +1132,7 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
     aimState,
     hoverPoint,
     calibration,
+    heightCalibration,
     toScreen,
   ]);
 
@@ -903,6 +1227,7 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
     }
 
     if (bestHit) {
+      const existing = measurements.find((m) => m.id === bestHit.id);
       setSelectedId(bestHit.id);
       setDraftStart(null);
       setAimState(null);
@@ -917,16 +1242,30 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
         isTouch,
       };
       const distMm = distancesMm.get(bestHit.id) ?? null;
-      const snap = applySnap(bestHit.pt, e.altKey);
-      setLoupe({
-        imagePoint: bestHit.pt,
-        snappedPoint: snap.snapped ? snap.point : null,
-        clientPoint,
-        isTouch,
-        label: distMm !== null ? formatDistance(distMm, unit) : null,
-        snapKind: snap.kind,
-        snapTangent: snap.tangent,
-      });
+      if (existing?.kind === 'height' && bestHit.end === 'b' && heightCalibration) {
+        const topRes = applyHeightTopSnap(existing.a, bestHit.pt, e.altKey);
+        setLoupe({
+          imagePoint: topRes ? topRes.projPoint : bestHit.pt,
+          snappedPoint: topRes?.snapped.snapped ? topRes.snapped.point : null,
+          clientPoint,
+          isTouch,
+          label: distMm !== null ? formatDistance(distMm, unit) : null,
+          snapKind: topRes?.snapped.kind ?? 'none',
+          snapTangent: topRes?.snapped.tangent,
+          guideRayDir: topRes?.snapped.rayDir,
+        });
+      } else {
+        const snap = applySnap(bestHit.pt, e.altKey);
+        setLoupe({
+          imagePoint: bestHit.pt,
+          snappedPoint: snap.snapped ? snap.point : null,
+          clientPoint,
+          isTouch,
+          label: distMm !== null ? formatDistance(distMm, unit) : null,
+          snapKind: snap.kind,
+          snapTangent: snap.tangent,
+        });
+      }
       return;
     }
 
@@ -1004,6 +1343,34 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
         snapKind: snapped.kind,
         snapTangent: snapped.tangent,
       });
+    } else if (measureTool === 'height' && heightCalibration) {
+      const topRes = applyHeightTopSnap(draftStart, rawImg, e.altKey);
+      if (!topRes) return;
+      const { projPoint, snapped: topSnapped } = topRes;
+      dragRef.current = {
+        type: 'place-p2',
+        rawPoint: rawImg,
+        currentPoint: topSnapped.point,
+        clientPoint,
+        isTouch,
+      };
+      const mm = estimateVerticalHeightMm(heightCalibration, draftStart, topSnapped.point);
+      setAimState({
+        point: topSnapped.point,
+        snapKind: topSnapped.kind,
+        tangent: topSnapped.tangent,
+        rayDir: topSnapped.rayDir,
+      });
+      setLoupe({
+        imagePoint: projPoint,
+        snappedPoint: topSnapped.snapped ? topSnapped.point : null,
+        clientPoint,
+        isTouch,
+        label: mm !== null ? formatDistance(mm, unit) : null,
+        snapKind: topSnapped.kind,
+        snapTangent: topSnapped.tangent,
+        guideRayDir: topSnapped.rayDir,
+      });
     } else {
       dragRef.current = {
         type: 'place-p2',
@@ -1066,8 +1433,20 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
           setPreviewEdge(hitEdge);
           if (hoverPoint) setHoverPoint(null);
         } else if (draftStart) {
-          const snapped = applySnap(rawImg, e.altKey);
-          setHoverPoint({ point: snapped.point, snapKind: snapped.kind, tangent: snapped.tangent });
+          if (measureTool === 'height' && heightCalibration) {
+            const topRes = applyHeightTopSnap(draftStart, rawImg, e.altKey);
+            if (topRes) {
+              setHoverPoint({
+                point: topRes.snapped.point,
+                snapKind: topRes.snapped.kind,
+                tangent: topRes.snapped.tangent,
+                rayDir: topRes.snapped.rayDir,
+              });
+            }
+          } else {
+            const snapped = applySnap(rawImg, e.altKey);
+            setHoverPoint({ point: snapped.point, snapKind: snapped.kind, tangent: snapped.tangent });
+          }
         } else if (hoverPoint) {
           setHoverPoint(null);
         }
@@ -1152,6 +1531,19 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
     }
 
     if (drag.type === 'place-p1') {
+      if (measureTool === 'height' && heightCalibration) {
+        if (!backprojectPointToCardPlane(heightCalibration, drag.currentPoint)) {
+          setResnapFeedback('Place base on surface');
+          if (resnapTimeoutRef.current !== null) {
+            window.clearTimeout(resnapTimeoutRef.current);
+          }
+          resnapTimeoutRef.current = window.setTimeout(() => {
+            resnapTimeoutRef.current = null;
+            setResnapFeedback(null);
+          }, 2200);
+          return;
+        }
+      }
       setDraftStart(drag.currentPoint);
       return;
     }
@@ -1159,7 +1551,8 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
     if (drag.type === 'place-p2') {
       if (draftStart && distance(toScreen(draftStart), toScreen(drag.currentPoint)) >= 4) {
         const id = `m-${nextMeasurementId++}`;
-        setMeasurements((prev) => [...prev, { id, a: draftStart, b: drag.currentPoint }]);
+        const kind = measureTool === 'height' ? 'height' : 'planar';
+        setMeasurements((prev) => [...prev, { id, a: draftStart, b: drag.currentPoint, kind }]);
         setSelectedId(id);
       }
       setDraftStart(null);
@@ -1207,6 +1600,19 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
     const fontSize = Math.round(Math.max(14, scaleBase * 22));
     for (const m of measurements) {
       const distMm = distancesMm.get(m.id) ?? null;
+
+      if (m.kind === 'height') {
+        drawHeightMeasurement(
+          ctx,
+          m.a,
+          m.b,
+          distMm !== null ? formatDistance(distMm, unit) : null,
+          fontSize,
+          Math.max(1, strokeUnit * 0.5),
+          false,
+        );
+        continue;
+      }
 
       ctx.save();
       ctx.lineCap = 'round';
@@ -1271,10 +1677,73 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
       : resnapFeedback
         ? resnapFeedback
         : measureTool === 'edges'
-          ? 'Tap any straight edge to measure'
-          : draftStart
-            ? 'Press and drag to place the second point'
-            : 'Press and drag to aim the first point';
+          ? 'Tap an edge'
+          : measureTool === 'height'
+            ? draftStart
+              ? 'Drag up to top'
+              : 'Place base'
+            : draftStart
+              ? 'Place second point'
+              : 'Place first point';
+
+  const heightNotices = useMemo(() => {
+    if (mode !== 'measure' || measureTool !== 'height' || !heightCalibration) return [];
+    const items: Array<{
+      id: string;
+      tone: 'severe' | 'warn' | 'info';
+      text: string;
+      showCaptureCta?: boolean;
+    }> = [];
+
+    if (heightCalibration.nearTopDown) {
+      items.push({
+        id: 'top-down',
+        tone: 'severe',
+        text: 'Too overhead · shoot from a lower angle',
+      });
+    }
+
+    if (!heightCalibration.hasGravitySensor) {
+      items.push({
+        id: 'no-tilt',
+        tone: 'warn',
+        text: 'No tilt data · lower accuracy',
+        showCaptureCta: hasWebCamera && Boolean(onReplacePhoto),
+      });
+    }
+
+    const isUploadedPhoto =
+      heightCalibration.gravitySource !== 'gravity-sensor' &&
+      heightCalibration.gravitySource !== 'device-orientation';
+    if (heightCalibration.missingExifFocal && isUploadedPhoto) {
+      items.push({
+        id: 'missing-lens',
+        tone: 'warn',
+        text: 'No lens info · lower accuracy',
+      });
+    }
+
+    if (heightCalibration.slantedSurface) {
+      items.push({
+        id: 'slanted-surface',
+        tone: 'info',
+        text: 'Surface tilted · using card angle',
+      });
+    }
+
+    return items;
+  }, [mode, measureTool, heightCalibration, hasWebCamera, onReplacePhoto]);
+
+  const heightNoticeSeverity: 'severe' | 'warn' | null = useMemo(() => {
+    if (heightNotices.length === 0 || !heightCalibration) return null;
+    if (
+      heightCalibration.nearTopDown ||
+      (!heightCalibration.hasGravitySensor && heightCalibration.missingExifFocal)
+    ) {
+      return 'severe';
+    }
+    return 'warn';
+  }, [heightNotices, heightCalibration]);
 
   const detectingCopy =
     detection.phase === 'loading' || detection.phase === 'detecting'
@@ -1404,6 +1873,9 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
                     onClick={() => {
                       setMeasureTool('points');
                       setPreviewEdge(null);
+                      setDraftStart(null);
+                      setAimState(null);
+                      setHoverPoint(null);
                     }}
                   >
                     Points
@@ -1420,6 +1892,21 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
                     }}
                   >
                     Edges
+                  </button>
+                  <button
+                    type="button"
+                    className={`seg-btn ${measureTool === 'height' ? 'active' : ''}`}
+                    aria-pressed={measureTool === 'height'}
+                    disabled={!heightCalibration}
+                    onClick={() => {
+                      setMeasureTool('height');
+                      setPreviewEdge(null);
+                      setDraftStart(null);
+                      setAimState(null);
+                      setHoverPoint(null);
+                    }}
+                  >
+                    Height
                   </button>
                 </div>
 
@@ -1441,6 +1928,74 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
                 ) : null}
               </div>
             ) : null}
+          </div>
+        ) : null}
+
+        {!detecting && heightNotices.length > 0 && heightNoticeSeverity ? (
+          <div className="height-notice-dock">
+            {heightNoticeCollapsed ? (
+              <button
+                type="button"
+                className={`height-info-btn is-${heightNoticeSeverity}`}
+                data-severity={heightNoticeSeverity}
+                aria-label="Show height notices"
+                aria-expanded={false}
+                onClick={() => setHeightNoticeCollapsed(false)}
+              >
+                <svg width="18" height="18" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+                  <circle cx="9" cy="5.25" r="1.2" fill="currentColor" />
+                  <path
+                    d="M9 8.2V13.2"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                  />
+                </svg>
+              </button>
+            ) : (
+              <div
+                className={`height-notice-card is-${heightNoticeSeverity}`}
+                data-severity={heightNoticeSeverity}
+                role="note"
+                aria-label="Height accuracy notices"
+              >
+                <div className="height-notice-list">
+                  {heightNotices.map((notice) => (
+                    <div
+                      key={notice.id}
+                      className={`height-notice-item is-${notice.tone}`}
+                      data-height-warning={notice.id}
+                    >
+                      <span className="height-notice-dot" aria-hidden="true" />
+                      <div className="height-notice-body">
+                        <p className="height-notice-text">{notice.text}</p>
+                        {notice.showCaptureCta ? (
+                          <button
+                            type="button"
+                            className="height-notice-cta"
+                            onClick={() => {
+                              void requestTiltSensorPermission();
+                              setTiltCameraOpen(true);
+                            }}
+                          >
+                            Use Web Capture
+                          </button>
+                        ) : null}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+                <button
+                  type="button"
+                  className="height-notice-dismiss"
+                  aria-label="Collapse height notices"
+                  aria-expanded={true}
+                  onClick={() => setHeightNoticeCollapsed(true)}
+                >
+                  ×
+                </button>
+              </div>
+            )}
           </div>
         ) : null}
 
@@ -1485,6 +2040,7 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
             label={loupe.label}
             snapKind={loupe.snapKind}
             snapTangent={loupe.snapTangent}
+            guideRayDir={loupe.guideRayDir}
           />
         ) : null}
       </div>
@@ -1492,7 +2048,7 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
       {mode === 'card' ? (
         <div className="bottom-bar">
           {detecting ? (
-            <p className="bottom-bar-hint">Looking for your reference card…</p>
+            <p className="bottom-bar-hint">Finding card…</p>
           ) : (
             <>
               <button
@@ -1501,7 +2057,7 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
                 onClick={handleResnap}
                 disabled={!quad}
               >
-                Re-snap edges
+                Re-snap
               </button>
               <button
                 type="button"
@@ -1512,7 +2068,7 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
                 }}
                 disabled={!calibration}
               >
-                Start measuring
+                Measure
               </button>
             </>
           )}
@@ -1523,6 +2079,11 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
           distancesMm={distancesMm}
           selectedId={selectedId}
           unit={unit}
+          emptyHint={
+            measureTool === 'height'
+              ? 'Place base, drag to top'
+              : 'Tap two points'
+          }
           onSelect={(id) => setSelectedId(id)}
           onDelete={(id) => {
             setMeasurements((prev) => prev.filter((m) => m.id !== id));
@@ -1537,6 +2098,16 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
           onSaveImage={handleSaveImage}
         />
       )}
+
+      {tiltCameraOpen && onReplacePhoto ? (
+        <CameraModal
+          onCapture={(nextPhoto) => {
+            setTiltCameraOpen(false);
+            onReplacePhoto(nextPhoto);
+          }}
+          onClose={() => setTiltCameraOpen(false)}
+        />
+      ) : null}
     </div>
   );
 }

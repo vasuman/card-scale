@@ -86,12 +86,12 @@ export function getDetectingCopy(phase: DetectionStage): DetectingCopy {
   if (phase === 'loading') {
     return {
       title: 'Loading detector…',
-      subtitle: 'Preparing automatic card detection',
+      subtitle: 'Getting ready',
     };
   }
   return {
     title: 'Finding card…',
-    subtitle: 'Locating card and snapping edges',
+    subtitle: 'Snapping edges',
   };
 }
 
@@ -102,6 +102,6 @@ export function getCardStatusCopy(
   if (phase === 'loading') return 'Loading detector…';
   if (phase === 'detecting') return 'Finding card…';
   if (resnapFeedback) return resnapFeedback;
-  if (phase === 'found') return 'Card locked — drag corners to fine-tune';
-  return 'No card detected — drag the corners onto your card';
+  if (phase === 'found') return 'Card locked · drag to adjust';
+  return 'No card detected · drag corners';
 }

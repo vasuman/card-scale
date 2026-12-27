@@ -7,7 +7,7 @@ export const MAX_LOUPE_CORNER_SNAP_RADIUS_IMG_PX = 10.5;
 export const SNAP_PREFERENCE_STORAGE_KEY = 'card-scale:snap-enabled';
 
 export type WorkspaceMode = 'card' | 'measure';
-export type MeasureTool = 'points' | 'edges';
+export type MeasureTool = 'points' | 'edges' | 'height';
 
 type StorageReader = Pick<Storage, 'getItem'>;
 type StorageWriter = Pick<Storage, 'setItem'>;
@@ -53,7 +53,7 @@ export function writeSnapPreference(enabled: boolean, storage?: StorageWriter | 
 }
 
 export function shouldShowSnapToggle(mode: WorkspaceMode, measureTool: MeasureTool): boolean {
-  return mode === 'measure' && measureTool === 'points';
+  return mode === 'measure' && (measureTool === 'points' || measureTool === 'height');
 }
 
 export function shouldApplySnap(snapEnabled: boolean, altKey: boolean): boolean {

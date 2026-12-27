@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { warmupCardDetector } from '../ml/cardDetector';
-import { CameraModal } from './CameraModal';
+import { CameraModal, requestTiltSensorPermission } from './CameraModal';
 import { loadPhotoFromBlob, type LoadedPhoto } from './imageLoader';
 
 interface StartScreenProps {
@@ -34,7 +34,7 @@ export function StartScreen({ onPhotoLoaded }: StartScreenProps) {
       const photo = await loadPhotoFromBlob(blob);
       onPhotoLoaded(photo);
     } catch {
-      setError('Could not read that image. Try a JPEG, PNG, or WebP photo.');
+      setError("Couldn't read image.");
       setLoading(false);
     }
   };
@@ -78,13 +78,24 @@ export function StartScreen({ onPhotoLoaded }: StartScreenProps) {
     return () => window.clearTimeout(timer);
   }, []);
 
-  const handleTakePhoto = () => {
+  const mobile = isMobileDevice();
+  const hasWebCamera =
+    typeof navigator !== 'undefined' &&
+    typeof navigator.mediaDevices?.getUserMedia === 'function';
+
+  const handleCaptureExperience = () => {
     setError(null);
-    if (isMobileDevice() || typeof navigator.mediaDevices?.getUserMedia !== 'function') {
+    if (!hasWebCamera) {
       captureInputRef.current?.click();
       return;
     }
+    void requestTiltSensorPermission();
     setCameraOpen(true);
+  };
+
+  const handleSystemCamera = () => {
+    setError(null);
+    captureInputRef.current?.click();
   };
 
   const handleFallbackNativeCamera = () => {
@@ -163,35 +174,46 @@ export function StartScreen({ onPhotoLoaded }: StartScreenProps) {
         </div>
 
         <h1 className="start-title">Card Scale</h1>
-        <p className="start-subtitle">
-          Take or choose a photo with any standard credit or ID card to measure flat objects next to
-          it.
-        </p>
+        <p className="start-subtitle">Place a card next to what you&apos;re measuring.</p>
 
         <div className="start-actions">
           <button
             type="button"
-            className="btn-primary btn-large"
-            onClick={handleTakePhoto}
+            className="btn-primary btn-capture"
+            onClick={handleCaptureExperience}
             disabled={loading}
           >
-            Take Photo
+            <span className="btn-capture-title">Web Capture</span>
+            <span className="btn-capture-subtitle">Supports height</span>
           </button>
-          <button
-            type="button"
-            className="btn-secondary btn-large"
-            onClick={() => fileInputRef.current?.click()}
-            disabled={loading}
-          >
-            {loading ? 'Opening photo…' : 'Choose Photo'}
-          </button>
+
+          <div className={`start-secondary-actions ${mobile ? 'is-two-col' : ''}`}>
+            {mobile ? (
+              <button
+                type="button"
+                className="btn-secondary btn-large"
+                onClick={handleSystemCamera}
+                disabled={loading}
+              >
+                System Camera
+              </button>
+            ) : null}
+            <button
+              type="button"
+              className="btn-secondary btn-large"
+              onClick={() => fileInputRef.current?.click()}
+              disabled={loading}
+            >
+              {loading ? 'Opening…' : 'Upload Photo'}
+            </button>
+          </div>
         </div>
 
-        <p className="start-hint">You can also drop an image here or paste from your clipboard.</p>
+        {!mobile ? <p className="start-hint">Or drop / paste an image</p> : null}
         {error ? <p className="start-error">{error}</p> : null}
       </div>
 
-      <p className="privacy-line">Runs privately in your browser — photos never leave your device.</p>
+      <p className="privacy-line">Private · runs on-device</p>
 
       <input
         ref={fileInputRef}

@@ -1,4 +1,5 @@
 import { extractLuma, registerRgbaForLuma } from '../geometry/refine';
+import type { CapturedGravity } from '../types';
 import { parseExifFromArrayBuffer, type PhotoExif } from '../utils/exif';
 
 export interface LoadedPhoto {
@@ -8,6 +9,7 @@ export interface LoadedPhoto {
   width: number;
   height: number;
   exif: PhotoExif | null;
+  capturedGravity?: CapturedGravity;
 }
 
 export interface PhotoCanvasMetadata {
@@ -93,7 +95,15 @@ function drawScaledToCanvas(
   const luma = createLazyLumaView(rgba, width, height);
   canvasMetadataMap.set(canvas, { rgba, exif });
 
-  return { canvas, luma, rgba, width, height, exif };
+  return {
+    canvas,
+    luma,
+    rgba,
+    width,
+    height,
+    exif,
+    capturedGravity: exif?.gravity,
+  };
 }
 
 export async function loadPhotoFromBlob(blob: Blob): Promise<LoadedPhoto> {
