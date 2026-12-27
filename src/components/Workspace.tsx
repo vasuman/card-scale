@@ -1,5 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  buildEdgeSnapIndex,
+  findNearestAutoEdge,
+  getObjectEdgeLines,
+  snapImagePoint,
+  type DetectedEdgeLine,
+  type SnapKind,
+  type SnapResult,
+} from '../geometry/edgeSnap';
+import {
   createCardCalibration,
   createDefaultCenteredQuad,
   distance,
@@ -20,6 +29,7 @@ interface WorkspaceProps {
 }
 
 type Mode = 'card' | 'measure';
+type MeasureTool = 'points' | 'edges';
 
 interface ViewTransform {
   scale: number;
@@ -32,34 +42,44 @@ interface LoupeState {
   clientPoint: Point;
   isTouch: boolean;
   label?: string | null;
+  snapKind?: SnapKind;
+  snapTangent?: Point | null;
+}
+
+interface AimState {
+  point: Point;
+  snapKind: SnapKind;
+  tangent?: Point;
 }
 
 type DragAction =
   | { type: 'corner'; index: number }
   | { type: 'endpoint'; id: string; end: 'a' | 'b' }
+  | { type: 'place-p1'; currentPoint: Point }
+  | { type: 'place-p2'; currentPoint: Point }
   | {
-      type: 'pan-or-tap';
+      type: 'auto-edge';
+      line: DetectedEdgeLine | null;
       downClient: Point;
-      downLocal: Point;
       startTx: number;
       startTy: number;
       moved: boolean;
+    }
+  | {
+      type: 'pan';
+      downClient: Point;
+      startTx: number;
+      startTy: number;
     };
+
+const SNAP_RADIUS_CSS_PX = 14;
+const AUTO_EDGE_RADIUS_CSS_PX = 28;
 
 function clampPoint(p: Point, width: number, height: number): Point {
   return {
     x: Math.max(0, Math.min(width, p.x)),
     y: Math.max(0, Math.min(height, p.y)),
   };
-}
-
-function pointToSegmentDist(p: Point, a: Point, b: Point): number {
-  const vx = b.x - a.x;
-  const vy = b.y - a.y;
-  const lenSq = vx * vx + vy * vy;
-  if (lenSq < 1e-6) return distance(p, a);
-  const t = Math.max(0, Math.min(1, ((p.x - a.x) * vx + (p.y - a.y) * vy) / lenSq));
-  return Math.hypot(p.x - (a.x + t * vx), p.y - (a.y + t * vy));
 }
 
 function drawRoundedRect(
@@ -126,6 +146,8 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
   const [detecting, setDetecting] = useState(true);
   const [autoFound, setAutoFound] = useState(false);
   const [mode, setMode] = useState<Mode>('card');
+  const [measureTool, setMeasureTool] = useState<MeasureTool>('points');
+  const [snapEnabled, setSnapEnabled] = useState(true);
   const [unit, setUnit] = useState<Unit>('cm');
   const [quad, setQuad] = useState<Quad>(() =>
     createDefaultCenteredQuad(photo.width, photo.height),
@@ -135,7 +157,9 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
   const [measurements, setMeasurements] = useState<Measurement[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [draftStart, setDraftStart] = useState<Point | null>(null);
-  const [hoverImagePoint, setHoverImagePoint] = useState<Point | null>(null);
+  const [aimState, setAimState] = useState<AimState | null>(null);
+  const [hoverPoint, setHoverPoint] = useState<AimState | null>(null);
+  const [previewEdge, setPreviewEdge] = useState<DetectedEdgeLine | null>(null);
   const [loupe, setLoupe] = useState<LoupeState | null>(null);
 
   const activePointersRef = useRef<Map<number, Point>>(new Map());
@@ -145,8 +169,15 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
     startView: ViewTransform;
   } | null>(null);
   const dragRef = useRef<DragAction | null>(null);
+  const spacePressedRef = useRef(false);
 
   const calibration = useMemo(() => createCardCalibration(quad), [quad]);
+
+  const edgeIndex = useMemo(() => buildEdgeSnapIndex(photo.canvas), [photo]);
+  const objectEdges = useMemo(
+    () => getObjectEdgeLines(edgeIndex, quad),
+    [edgeIndex, quad],
+  );
 
   const distancesMm = useMemo(() => {
     const map = new Map<string, number | null>();
@@ -203,6 +234,9 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
     setMeasurements([]);
     setSelectedId(null);
     setDraftStart(null);
+    setAimState(null);
+    setHoverPoint(null);
+    setPreviewEdge(null);
     setResnapFeedback(null);
 
     detectCardInCanvas(photo.canvas, photo.luma)
@@ -230,18 +264,31 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
     };
   }, [photo]);
 
-  // Keyboard shortcuts: Escape cancels draft, Delete/Backspace removes selected measurement.
+  // Keyboard shortcuts: Escape cancels draft, Delete/Backspace removes selected, Space pans.
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
+      if (e.code === 'Space') {
+        spacePressedRef.current = true;
+      } else if (e.key === 'Escape') {
         setDraftStart(null);
+        setAimState(null);
+        setPreviewEdge(null);
       } else if ((e.key === 'Backspace' || e.key === 'Delete') && mode === 'measure' && selectedId) {
         setMeasurements((prev) => prev.filter((m) => m.id !== selectedId));
         setSelectedId(null);
       }
     };
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code === 'Space') {
+        spacePressedRef.current = false;
+      }
+    };
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+    };
   }, [mode, selectedId]);
 
   const toScreen = useCallback(
@@ -260,22 +307,34 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
     [view],
   );
 
-  const zoomAt = useCallback(
-    (factor: number, anchorLocal: Point) => {
-      setView((prev) => {
-        const minScale = fitScaleRef.current * 0.55;
-        const maxScale = fitScaleRef.current * 14;
-        const nextScale = Math.max(minScale, Math.min(maxScale, prev.scale * factor));
-        const ratio = nextScale / prev.scale;
-        return {
-          scale: nextScale,
-          tx: anchorLocal.x - (anchorLocal.x - prev.tx) * ratio,
-          ty: anchorLocal.y - (anchorLocal.y - prev.ty) * ratio,
-        };
-      });
+  const applySnap = useCallback(
+    (rawPoint: Point): SnapResult => {
+      if (!snapEnabled) {
+        return { point: rawPoint, kind: 'none', snapped: false, distancePx: Infinity };
+      }
+      const radiusImgPx = SNAP_RADIUS_CSS_PX / Math.max(0.1, view.scale);
+      const res = snapImagePoint(edgeIndex, rawPoint, radiusImgPx);
+      return {
+        ...res,
+        point: clampPoint(res.point, photo.width, photo.height),
+      };
     },
-    [],
+    [snapEnabled, edgeIndex, view.scale, photo.width, photo.height],
   );
+
+  const zoomAt = useCallback((factor: number, anchorLocal: Point) => {
+    setView((prev) => {
+      const minScale = fitScaleRef.current * 0.55;
+      const maxScale = fitScaleRef.current * 14;
+      const nextScale = Math.max(minScale, Math.min(maxScale, prev.scale * factor));
+      const ratio = nextScale / prev.scale;
+      return {
+        scale: nextScale,
+        tx: anchorLocal.x - (anchorLocal.x - prev.tx) * ratio,
+        ty: anchorLocal.y - (anchorLocal.y - prev.ty) * ratio,
+      };
+    });
+  }, []);
 
   // Wheel zoom anchored at cursor.
   useEffect(() => {
@@ -304,7 +363,7 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
     window.setTimeout(() => setResnapFeedback(null), 1800);
   };
 
-  // Render full stage canvas (photo + card quad + measurement overlays).
+  // Render full stage canvas (photo + card quad + edge hints + measurement overlays).
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas || stageSize.width <= 0 || stageSize.height <= 0) return;
@@ -354,7 +413,6 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
       ctx.strokeStyle = '#ffffff';
       ctx.stroke();
 
-      // Corner handles
       for (let i = 0; i < 4; i++) {
         const pt = screenQuad[i];
         ctx.beginPath();
@@ -385,14 +443,76 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
     }
     ctx.restore();
 
-    // Draw measurements
+    // Subtle hints of tappable straight object edges in Auto-edge mode
+    if (mode === 'measure' && measureTool === 'edges') {
+      ctx.save();
+      ctx.lineCap = 'round';
+      const topHints = objectEdges.slice(0, 45);
+      for (const edge of topHints) {
+        const sa = toScreen(edge.a);
+        const sb = toScreen(edge.b);
+        ctx.beginPath();
+        ctx.moveTo(sa.x, sa.y);
+        ctx.lineTo(sb.x, sb.y);
+        ctx.lineWidth = 3;
+        ctx.strokeStyle = 'rgba(0, 0, 0, 0.22)';
+        ctx.stroke();
+        ctx.lineWidth = 1.15;
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.42)';
+        ctx.stroke();
+      }
+
+      if (previewEdge) {
+        const sa = toScreen(previewEdge.a);
+        const sb = toScreen(previewEdge.b);
+        ctx.beginPath();
+        ctx.moveTo(sa.x, sa.y);
+        ctx.lineTo(sb.x, sb.y);
+        ctx.lineWidth = 5.5;
+        ctx.strokeStyle = 'rgba(0, 0, 0, 0.8)';
+        ctx.stroke();
+        ctx.lineWidth = 2.6;
+        ctx.strokeStyle = '#ffffff';
+        ctx.stroke();
+
+        for (const ep of [sa, sb]) {
+          ctx.beginPath();
+          ctx.arc(ep.x, ep.y, 5.5, 0, Math.PI * 2);
+          ctx.fillStyle = '#ffffff';
+          ctx.fill();
+          ctx.lineWidth = 2;
+          ctx.strokeStyle = '#111111';
+          ctx.stroke();
+        }
+
+        if (calibration) {
+          const mm = measureSegmentMm(calibration, previewEdge.a, previewEdge.b);
+          if (mm !== null) {
+            const mx = 0.5 * (sa.x + sb.x);
+            const my = 0.5 * (sa.y + sb.y);
+            const dx = sb.x - sa.x;
+            const dy = sb.y - sa.y;
+            const len = Math.hypot(dx, dy) || 1;
+            let nx = -dy / len;
+            let ny = dx / len;
+            if (ny > 0) {
+              nx = -nx;
+              ny = -ny;
+            }
+            drawPillLabel(ctx, formatDistance(mm, unit), mx + nx * 22, my + ny * 22, 13, true);
+          }
+        }
+      }
+      ctx.restore();
+    }
+
+    // Draw committed measurements
     for (const m of measurements) {
       const sa = toScreen(m.a);
       const sb = toScreen(m.b);
       const isSelected = m.id === selectedId;
       const distMm = distancesMm.get(m.id) ?? null;
 
-      // Dual-contrast line
       ctx.save();
       ctx.lineCap = 'round';
       ctx.beginPath();
@@ -405,7 +525,6 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
       ctx.strokeStyle = '#ffffff';
       ctx.stroke();
 
-      // Endpoint rings
       for (const ep of [sa, sb]) {
         ctx.beginPath();
         ctx.arc(ep.x, ep.y, isSelected ? 7.5 : 6, 0, Math.PI * 2);
@@ -433,43 +552,107 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
       }
     }
 
-    // Draw draft measurement point & live preview line
-    if (mode === 'measure' && draftStart) {
-      const sa = toScreen(draftStart);
-      if (hoverImagePoint) {
-        const sb = toScreen(hoverImagePoint);
-        ctx.save();
-        ctx.setLineDash([6, 5]);
-        ctx.beginPath();
-        ctx.moveTo(sa.x, sa.y);
-        ctx.lineTo(sb.x, sb.y);
-        ctx.lineWidth = 3.5;
-        ctx.strokeStyle = 'rgba(0, 0, 0, 0.6)';
-        ctx.stroke();
-        ctx.lineWidth = 1.6;
-        ctx.strokeStyle = '#ffffff';
-        ctx.stroke();
-        ctx.restore();
+    // Draw active aiming marker (Point 1) or live ruler line + distance (Point 2)
+    if (mode === 'measure' && measureTool === 'points') {
+      const activeTarget = aimState ?? hoverPoint;
 
-        if (calibration) {
-          const previewMm = measureSegmentMm(calibration, draftStart, hoverImagePoint);
-          if (previewMm !== null) {
-            const mx = 0.5 * (sa.x + sb.x);
-            const my = 0.5 * (sa.y + sb.y);
-            drawPillLabel(ctx, formatDistance(previewMm, unit), mx, my - 22, 12, false);
+      if (draftStart) {
+        const sa = toScreen(draftStart);
+
+        if (activeTarget) {
+          const sb = toScreen(activeTarget.point);
+          ctx.save();
+          if (!aimState) ctx.setLineDash([6, 5]);
+          ctx.lineCap = 'round';
+          ctx.beginPath();
+          ctx.moveTo(sa.x, sa.y);
+          ctx.lineTo(sb.x, sb.y);
+          ctx.lineWidth = 4.2;
+          ctx.strokeStyle = 'rgba(0, 0, 0, 0.72)';
+          ctx.stroke();
+          ctx.lineWidth = 2;
+          ctx.strokeStyle = '#ffffff';
+          ctx.stroke();
+          ctx.restore();
+
+          // Live target indicator
+          ctx.save();
+          ctx.beginPath();
+          if (activeTarget.snapKind === 'corner') {
+            const d = 7;
+            ctx.moveTo(sb.x, sb.y - d);
+            ctx.lineTo(sb.x + d, sb.y);
+            ctx.lineTo(sb.x, sb.y + d);
+            ctx.lineTo(sb.x - d, sb.y);
+            ctx.closePath();
+          } else {
+            ctx.arc(sb.x, sb.y, 6, 0, Math.PI * 2);
+          }
+          ctx.fillStyle = '#ffffff';
+          ctx.fill();
+          ctx.lineWidth = 2;
+          ctx.strokeStyle = '#111111';
+          ctx.stroke();
+          ctx.restore();
+
+          if (calibration) {
+            const previewMm = measureSegmentMm(calibration, draftStart, activeTarget.point);
+            if (previewMm !== null) {
+              const mx = 0.5 * (sa.x + sb.x);
+              const my = 0.5 * (sa.y + sb.y);
+              const dx = sb.x - sa.x;
+              const dy = sb.y - sa.y;
+              const len = Math.hypot(dx, dy) || 1;
+              let nx = -dy / len;
+              let ny = dx / len;
+              if (ny > 0) {
+                nx = -nx;
+                ny = -ny;
+              }
+              drawPillLabel(
+                ctx,
+                formatDistance(previewMm, unit),
+                mx + nx * 22,
+                my + ny * 22,
+                13,
+                true,
+              );
+            }
           }
         }
-      }
 
-      ctx.save();
-      ctx.beginPath();
-      ctx.arc(sa.x, sa.y, 7, 0, Math.PI * 2);
-      ctx.fillStyle = '#ffffff';
-      ctx.fill();
-      ctx.lineWidth = 2.2;
-      ctx.strokeStyle = '#111111';
-      ctx.stroke();
-      ctx.restore();
+        // Committed Point 1 handle
+        ctx.save();
+        ctx.beginPath();
+        ctx.arc(sa.x, sa.y, 7, 0, Math.PI * 2);
+        ctx.fillStyle = '#ffffff';
+        ctx.fill();
+        ctx.lineWidth = 2.2;
+        ctx.strokeStyle = '#111111';
+        ctx.stroke();
+        ctx.restore();
+      } else if (aimState) {
+        // Point 1 live aiming indicator while dragging with loupe
+        const sp = toScreen(aimState.point);
+        ctx.save();
+        ctx.beginPath();
+        if (aimState.snapKind === 'corner') {
+          const d = 7.5;
+          ctx.moveTo(sp.x, sp.y - d);
+          ctx.lineTo(sp.x + d, sp.y);
+          ctx.lineTo(sp.x, sp.y + d);
+          ctx.lineTo(sp.x - d, sp.y);
+          ctx.closePath();
+        } else {
+          ctx.arc(sp.x, sp.y, 6.5, 0, Math.PI * 2);
+        }
+        ctx.fillStyle = '#ffffff';
+        ctx.fill();
+        ctx.lineWidth = 2.2;
+        ctx.strokeStyle = '#111111';
+        ctx.stroke();
+        ctx.restore();
+      }
     }
 
     ctx.restore();
@@ -479,12 +662,16 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
     view,
     quad,
     mode,
+    measureTool,
+    objectEdges,
+    previewEdge,
     measurements,
     selectedId,
     distancesMm,
     unit,
     draftStart,
-    hoverImagePoint,
+    aimState,
+    hoverPoint,
     calibration,
     toScreen,
   ]);
@@ -495,13 +682,19 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
   };
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    e.currentTarget.setPointerCapture(e.pointerId);
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore capture failures on synthetic or already-ended pointers.
+    }
     const local = getLocalPoint(e);
     activePointersRef.current.set(e.pointerId, local);
 
-    // Two-finger pinch-zoom + pan
+    // Two-finger pinch-zoom + pan cleanly cancels any pending point placement or drag
     if (activePointersRef.current.size === 2) {
       dragRef.current = null;
+      setAimState(null);
+      setPreviewEdge(null);
       setLoupe(null);
       const pts = Array.from(activePointersRef.current.values());
       pinchStartRef.current = {
@@ -516,6 +709,17 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
 
     const isTouch = e.pointerType === 'touch';
     const hitRadius = isTouch ? 28 : 18;
+
+    // Desktop pan via middle/right button or Space+drag
+    if (!isTouch && (e.button === 1 || e.button === 2 || spacePressedRef.current)) {
+      dragRef.current = {
+        type: 'pan',
+        downClient: { x: e.clientX, y: e.clientY },
+        startTx: view.tx,
+        startTy: view.ty,
+      };
+      return;
+    }
 
     if (mode === 'card') {
       let bestCorner = -1;
@@ -537,42 +741,120 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
         });
         return;
       }
-    } else if (mode === 'measure') {
-      let bestHit: { id: string; end: 'a' | 'b'; pt: Point } | null = null;
-      let bestDist = hitRadius;
-      for (const m of measurements) {
-        for (const end of ['a', 'b'] as const) {
-          const d = distance(local, toScreen(m[end]));
-          if (d < bestDist) {
-            bestDist = d;
-            bestHit = { id: m.id, end, pt: m[end] };
-          }
-        }
-      }
 
-      if (bestHit) {
-        setSelectedId(bestHit.id);
-        setDraftStart(null);
-        dragRef.current = { type: 'endpoint', id: bestHit.id, end: bestHit.end };
-        const distMm = distancesMm.get(bestHit.id) ?? null;
-        setLoupe({
-          imagePoint: bestHit.pt,
-          clientPoint: { x: e.clientX, y: e.clientY },
-          isTouch,
-          label: distMm !== null ? formatDistance(distMm, unit) : null,
-        });
-        return;
+      dragRef.current = {
+        type: 'pan',
+        downClient: { x: e.clientX, y: e.clientY },
+        startTx: view.tx,
+        startTy: view.ty,
+      };
+      return;
+    }
+
+    // Measure mode: always allow dragging any existing measurement endpoint with the loupe
+    let bestHit: { id: string; end: 'a' | 'b'; pt: Point } | null = null;
+    let bestDist = hitRadius;
+    for (const m of measurements) {
+      for (const end of ['a', 'b'] as const) {
+        const d = distance(local, toScreen(m[end]));
+        if (d < bestDist) {
+          bestDist = d;
+          bestHit = { id: m.id, end, pt: m[end] };
+        }
       }
     }
 
-    dragRef.current = {
-      type: 'pan-or-tap',
-      downClient: { x: e.clientX, y: e.clientY },
-      downLocal: local,
-      startTx: view.tx,
-      startTy: view.ty,
-      moved: false,
-    };
+    if (bestHit) {
+      setSelectedId(bestHit.id);
+      setDraftStart(null);
+      setAimState(null);
+      setPreviewEdge(null);
+      dragRef.current = { type: 'endpoint', id: bestHit.id, end: bestHit.end };
+      const distMm = distancesMm.get(bestHit.id) ?? null;
+      const snap = applySnap(bestHit.pt);
+      setLoupe({
+        imagePoint: bestHit.pt,
+        clientPoint: { x: e.clientX, y: e.clientY },
+        isTouch,
+        label: distMm !== null ? formatDistance(distMm, unit) : null,
+        snapKind: snap.kind,
+        snapTangent: snap.tangent,
+      });
+      return;
+    }
+
+    if (measureTool === 'edges') {
+      const rawImg = clampPoint(toImage(local), photo.width, photo.height);
+      const hitEdge = findNearestAutoEdge(
+        edgeIndex,
+        rawImg,
+        AUTO_EDGE_RADIUS_CSS_PX / Math.max(0.1, view.scale),
+        quad,
+      );
+      if (hitEdge) {
+        setPreviewEdge(hitEdge);
+        dragRef.current = {
+          type: 'auto-edge',
+          line: hitEdge,
+          downClient: { x: e.clientX, y: e.clientY },
+          startTx: view.tx,
+          startTy: view.ty,
+          moved: false,
+        };
+      } else {
+        setPreviewEdge(null);
+        dragRef.current = {
+          type: 'pan',
+          downClient: { x: e.clientX, y: e.clientY },
+          startTx: view.tx,
+          startTy: view.ty,
+        };
+      }
+      return;
+    }
+
+    // Measure -> Points mode: press-and-drag magnifier loupe for BOTH Point 1 and Point 2
+    const rawImg = clampPoint(toImage(local), photo.width, photo.height);
+    const snapped = applySnap(rawImg);
+
+    // Allow repositioning draftStart if user grabs it directly
+    if (draftStart && distance(local, toScreen(draftStart)) < hitRadius) {
+      setDraftStart(null);
+      dragRef.current = { type: 'place-p1', currentPoint: snapped.point };
+      setAimState({ point: snapped.point, snapKind: snapped.kind, tangent: snapped.tangent });
+      setLoupe({
+        imagePoint: snapped.point,
+        clientPoint: { x: e.clientX, y: e.clientY },
+        isTouch,
+        snapKind: snapped.kind,
+        snapTangent: snapped.tangent,
+      });
+      return;
+    }
+
+    if (!draftStart) {
+      dragRef.current = { type: 'place-p1', currentPoint: snapped.point };
+      setAimState({ point: snapped.point, snapKind: snapped.kind, tangent: snapped.tangent });
+      setLoupe({
+        imagePoint: snapped.point,
+        clientPoint: { x: e.clientX, y: e.clientY },
+        isTouch,
+        snapKind: snapped.kind,
+        snapTangent: snapped.tangent,
+      });
+    } else {
+      dragRef.current = { type: 'place-p2', currentPoint: snapped.point };
+      const mm = calibration ? measureSegmentMm(calibration, draftStart, snapped.point) : null;
+      setAimState({ point: snapped.point, snapKind: snapped.kind, tangent: snapped.tangent });
+      setLoupe({
+        imagePoint: snapped.point,
+        clientPoint: { x: e.clientX, y: e.clientY },
+        isTouch,
+        label: mm !== null ? formatDistance(mm, unit) : null,
+        snapKind: snapped.kind,
+        snapTangent: snapped.tangent,
+      });
+    }
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -603,10 +885,23 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
 
     const drag = dragRef.current;
     if (!drag) {
-      if (mode === 'measure' && draftStart && e.pointerType === 'mouse') {
-        setHoverImagePoint(clampPoint(toImage(local), photo.width, photo.height));
-      } else if (hoverImagePoint) {
-        setHoverImagePoint(null);
+      if (mode === 'measure' && e.pointerType === 'mouse') {
+        const rawImg = clampPoint(toImage(local), photo.width, photo.height);
+        if (measureTool === 'edges') {
+          const hitEdge = findNearestAutoEdge(
+            edgeIndex,
+            rawImg,
+            AUTO_EDGE_RADIUS_CSS_PX / Math.max(0.1, view.scale),
+            quad,
+          );
+          setPreviewEdge(hitEdge);
+          if (hoverPoint) setHoverPoint(null);
+        } else if (draftStart) {
+          const snapped = applySnap(rawImg);
+          setHoverPoint({ point: snapped.point, snapKind: snapped.kind, tangent: snapped.tangent });
+        } else if (hoverPoint) {
+          setHoverPoint(null);
+        }
       }
       return;
     }
@@ -629,12 +924,14 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
     }
 
     if (drag.type === 'endpoint') {
-      const nextImg = clampPoint(toImage(local), photo.width, photo.height);
+      const rawImg = clampPoint(toImage(local), photo.width, photo.height);
+      const snapped = applySnap(rawImg);
       let liveLabel: string | null = null;
       setMeasurements((prev) =>
         prev.map((m) => {
           if (m.id !== drag.id) return m;
-          const updated = drag.end === 'a' ? { ...m, a: nextImg } : { ...m, b: nextImg };
+          const updated =
+            drag.end === 'a' ? { ...m, a: snapped.point } : { ...m, b: snapped.point };
           if (calibration) {
             const mm = measureSegmentMm(calibration, updated.a, updated.b);
             liveLabel = mm !== null ? formatDistance(mm, unit) : null;
@@ -643,19 +940,56 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
         }),
       );
       setLoupe({
-        imagePoint: nextImg,
+        imagePoint: snapped.point,
         clientPoint: { x: e.clientX, y: e.clientY },
         isTouch,
         label: liveLabel,
+        snapKind: snapped.kind,
+        snapTangent: snapped.tangent,
       });
       return;
     }
 
-    if (drag.type === 'pan-or-tap') {
+    if (drag.type === 'place-p1') {
+      const rawImg = clampPoint(toImage(local), photo.width, photo.height);
+      const snapped = applySnap(rawImg);
+      drag.currentPoint = snapped.point;
+      setAimState({ point: snapped.point, snapKind: snapped.kind, tangent: snapped.tangent });
+      setLoupe({
+        imagePoint: snapped.point,
+        clientPoint: { x: e.clientX, y: e.clientY },
+        isTouch,
+        snapKind: snapped.kind,
+        snapTangent: snapped.tangent,
+      });
+      return;
+    }
+
+    if (drag.type === 'place-p2') {
+      const rawImg = clampPoint(toImage(local), photo.width, photo.height);
+      const snapped = applySnap(rawImg);
+      drag.currentPoint = snapped.point;
+      const mm =
+        calibration && draftStart ? measureSegmentMm(calibration, draftStart, snapped.point) : null;
+      setAimState({ point: snapped.point, snapKind: snapped.kind, tangent: snapped.tangent });
+      setLoupe({
+        imagePoint: snapped.point,
+        clientPoint: { x: e.clientX, y: e.clientY },
+        isTouch,
+        label: mm !== null ? formatDistance(mm, unit) : null,
+        snapKind: snapped.kind,
+        snapTangent: snapped.tangent,
+      });
+      return;
+    }
+
+    if (drag.type === 'auto-edge') {
       const dx = e.clientX - drag.downClient.x;
       const dy = e.clientY - drag.downClient.y;
-      if (!drag.moved && Math.hypot(dx, dy) > 7) {
+      if (!drag.moved && Math.hypot(dx, dy) > 12) {
         drag.moved = true;
+        drag.line = null;
+        setPreviewEdge(null);
       }
       if (drag.moved) {
         setView((prev) => ({
@@ -664,6 +998,17 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
           ty: drag.startTy + dy,
         }));
       }
+      return;
+    }
+
+    if (drag.type === 'pan') {
+      const dx = e.clientX - drag.downClient.x;
+      const dy = e.clientY - drag.downClient.y;
+      setView((prev) => ({
+        ...prev,
+        tx: drag.startTx + dx,
+        ty: drag.startTy + dy,
+      }));
     }
   };
 
@@ -676,39 +1021,41 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
     const drag = dragRef.current;
     dragRef.current = null;
     setLoupe(null);
+    setAimState(null);
 
-    if (cancelled || !drag) return;
+    if (cancelled || !drag) {
+      setPreviewEdge(null);
+      return;
+    }
 
     if (drag.type === 'corner') {
       setQuad((prev) => orderCornersLongEdgeFirst(prev));
       return;
     }
 
-    if (drag.type === 'pan-or-tap' && !drag.moved && mode === 'measure') {
-      const local = getLocalPoint(e);
+    if (drag.type === 'place-p1') {
+      setDraftStart(drag.currentPoint);
+      return;
+    }
 
-      // Check if user tapped an existing measurement line to select it
-      if (!draftStart) {
-        for (const m of measurements) {
-          if (pointToSegmentDist(local, toScreen(m.a), toScreen(m.b)) < 14) {
-            setSelectedId(m.id);
-            return;
-          }
-        }
+    if (drag.type === 'place-p2') {
+      if (draftStart && distance(toScreen(draftStart), toScreen(drag.currentPoint)) >= 4) {
+        const id = `m-${nextMeasurementId++}`;
+        setMeasurements((prev) => [...prev, { id, a: draftStart, b: drag.currentPoint }]);
+        setSelectedId(id);
       }
+      setDraftStart(null);
+      setHoverPoint(null);
+      return;
+    }
 
-      const imgPt = clampPoint(toImage(local), photo.width, photo.height);
-      if (!draftStart) {
-        setDraftStart(imgPt);
-      } else {
-        if (distance(toScreen(draftStart), local) >= 4) {
-          const id = `m-${nextMeasurementId++}`;
-          setMeasurements((prev) => [...prev, { id, a: draftStart, b: imgPt }]);
-          setSelectedId(id);
-        }
-        setDraftStart(null);
-        setHoverImagePoint(null);
+    if (drag.type === 'auto-edge') {
+      if (!drag.moved && drag.line) {
+        const id = `m-${nextMeasurementId++}`;
+        setMeasurements((prev) => [...prev, { id, a: drag.line!.a, b: drag.line!.b }]);
+        setSelectedId(id);
       }
+      setPreviewEdge(null);
     }
   };
 
@@ -724,7 +1071,6 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
     const scaleBase = Math.max(photo.width, photo.height) / 1000;
     const strokeUnit = Math.max(1.5, scaleBase * 2.5);
 
-    // Subtle card reference outline
     ctx.save();
     ctx.beginPath();
     ctx.moveTo(quad[0].x, quad[0].y);
@@ -739,7 +1085,6 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
     ctx.stroke();
     ctx.restore();
 
-    // Measurements
     const fontSize = Math.round(Math.max(14, scaleBase * 22));
     for (const m of measurements) {
       const distMm = distancesMm.get(m.id) ?? null;
@@ -809,9 +1154,11 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
         ? autoFound
           ? 'Card locked — drag corners to fine-tune'
           : 'Align the four corners with your card'
-        : draftStart
-          ? 'Tap the second point to finish'
-          : 'Tap two points to measure · drag endpoints to refine';
+        : measureTool === 'edges'
+          ? 'Tap any straight edge to measure'
+          : draftStart
+            ? 'Press and drag to place the second point'
+            : 'Press and drag to aim the first point';
 
   return (
     <div className="workspace">
@@ -829,7 +1176,9 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
             onClick={() => {
               setMode('card');
               setDraftStart(null);
-              setHoverImagePoint(null);
+              setAimState(null);
+              setHoverPoint(null);
+              setPreviewEdge(null);
               setResnapFeedback(null);
             }}
           >
@@ -868,18 +1217,78 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
         <canvas
           ref={canvasRef}
           className={`stage-canvas ${mode === 'measure' ? 'cursor-crosshair' : ''}`}
+          onContextMenu={(e) => e.preventDefault()}
           onPointerDown={handlePointerDown}
           onPointerMove={handlePointerMove}
           onPointerUp={(e) => finishPointer(e, false)}
           onPointerCancel={(e) => finishPointer(e, true)}
-          onPointerLeave={() => setHoverImagePoint(null)}
+          onPointerLeave={() => {
+            setHoverPoint(null);
+            if (!dragRef.current) setPreviewEdge(null);
+          }}
         />
 
         <div className="stage-hud-top">
-          <div className="status-pill" role="status" aria-live="polite">
-            {detecting ? <span className="spinner-dot" aria-hidden="true" /> : null}
-            <span>{statusMessage}</span>
+          <div className="hud-row">
+            <div className="status-pill" role="status" aria-live="polite">
+              {detecting ? <span className="spinner-dot" aria-hidden="true" /> : null}
+              <span>{statusMessage}</span>
+            </div>
+            {mode === 'measure' && draftStart ? (
+              <button
+                type="button"
+                className="hud-chip"
+                onClick={() => {
+                  setDraftStart(null);
+                  setAimState(null);
+                  setHoverPoint(null);
+                }}
+              >
+                Cancel
+              </button>
+            ) : null}
           </div>
+
+          {mode === 'measure' ? (
+            <div className="measure-controls" role="toolbar" aria-label="Measurement tools">
+              <div className="segmented segmented-hud" role="group" aria-label="Tool">
+                <button
+                  type="button"
+                  className={`seg-btn ${measureTool === 'points' ? 'active' : ''}`}
+                  aria-pressed={measureTool === 'points'}
+                  onClick={() => {
+                    setMeasureTool('points');
+                    setPreviewEdge(null);
+                  }}
+                >
+                  Points
+                </button>
+                <button
+                  type="button"
+                  className={`seg-btn ${measureTool === 'edges' ? 'active' : ''}`}
+                  aria-pressed={measureTool === 'edges'}
+                  onClick={() => {
+                    setMeasureTool('edges');
+                    setDraftStart(null);
+                    setAimState(null);
+                    setHoverPoint(null);
+                  }}
+                >
+                  Edges
+                </button>
+              </div>
+
+              <button
+                type="button"
+                className={`snap-pill ${snapEnabled ? 'active' : ''}`}
+                aria-pressed={snapEnabled}
+                onClick={() => setSnapEnabled((v) => !v)}
+              >
+                <span className="snap-dot" aria-hidden="true" />
+                <span>Snap</span>
+              </button>
+            </div>
+          ) : null}
         </div>
 
         <div className="zoom-controls" aria-label="Zoom controls">
@@ -920,6 +1329,8 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
             clientPoint={loupe.clientPoint}
             isTouch={loupe.isTouch}
             label={loupe.label}
+            snapKind={loupe.snapKind}
+            snapTangent={loupe.snapTangent}
           />
         ) : null}
       </div>
@@ -961,6 +1372,7 @@ export function Workspace({ photo, onResetPhoto }: WorkspaceProps) {
             setMeasurements([]);
             setSelectedId(null);
             setDraftStart(null);
+            setAimState(null);
           }}
           onSaveImage={handleSaveImage}
         />

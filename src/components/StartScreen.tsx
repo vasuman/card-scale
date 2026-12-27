@@ -6,6 +6,18 @@ interface StartScreenProps {
   onPhotoLoaded: (photo: LoadedPhoto) => void;
 }
 
+function isMobileDevice(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const uaData = (navigator as Navigator & { userAgentData?: { mobile?: boolean } })
+    .userAgentData;
+  if (uaData?.mobile) return true;
+  const ua = navigator.userAgent || '';
+  if (/Android|iPhone|iPad|iPod|Mobile/i.test(ua)) return true;
+  // iPadOS Safari reports a desktop Macintosh UA while exposing multi-touch.
+  if (/Macintosh/i.test(ua) && navigator.maxTouchPoints > 1) return true;
+  return false;
+}
+
 export function StartScreen({ onPhotoLoaded }: StartScreenProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const captureInputRef = useRef<HTMLInputElement | null>(null);
@@ -47,11 +59,11 @@ export function StartScreen({ onPhotoLoaded }: StartScreenProps) {
 
   const handleTakePhoto = () => {
     setError(null);
-    if (typeof navigator.mediaDevices?.getUserMedia === 'function') {
-      setCameraOpen(true);
-    } else {
+    if (isMobileDevice() || typeof navigator.mediaDevices?.getUserMedia !== 'function') {
       captureInputRef.current?.click();
+      return;
     }
+    setCameraOpen(true);
   };
 
   const handleFallbackNativeCamera = () => {
