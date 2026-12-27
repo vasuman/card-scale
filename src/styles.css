@@ -426,8 +426,83 @@ button:disabled {
   left: 12px;
   right: 12px;
   display: flex;
-  justify-content: center;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
   pointer-events: none;
+}
+
+.hud-row {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  max-width: 100%;
+}
+
+.hud-chip {
+  pointer-events: auto;
+  padding: 6px 12px;
+  border-radius: 999px;
+  background: var(--surface-elevated);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-sm);
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink);
+  backdrop-filter: blur(8px);
+}
+
+.hud-chip:hover {
+  background: var(--btn-secondary-bg);
+}
+
+.measure-controls {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.segmented-hud {
+  background: var(--surface-elevated);
+  box-shadow: var(--shadow-sm);
+  backdrop-filter: blur(8px);
+}
+
+.snap-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 33px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-elevated);
+  box-shadow: var(--shadow-sm);
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink-muted);
+  backdrop-filter: blur(8px);
+  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.snap-pill.active {
+  background: var(--btn-primary-bg);
+  color: var(--ink-inverse);
+  border-color: var(--btn-primary-bg);
+}
+
+.snap-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  opacity: 0.45;
+}
+
+.snap-pill.active .snap-dot {
+  opacity: 1;
 }
 
 .status-pill {
@@ -520,10 +595,33 @@ button:disabled {
   background: #141414;
 }
 
+.loupe.loupe-corner {
+  box-shadow:
+    0 0 0 2px #111111,
+    0 0 0 4px #ffffff,
+    var(--shadow-md);
+}
+
 .loupe-canvas {
   display: block;
   width: 100%;
   height: 100%;
+}
+
+.loupe-snap-tag {
+  position: absolute;
+  top: 8px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.92);
+  color: #111111;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+  white-space: nowrap;
 }
 
 .loupe-label {
