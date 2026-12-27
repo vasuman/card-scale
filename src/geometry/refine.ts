@@ -11,7 +11,7 @@ export interface Line2D {
 /**
  * Accepts either a single-channel grayscale luma buffer (`width * height`) or
  * a packed 4-channel RGBA buffer (`width * height * 4`). RGBA buffers use
- * max-channel RGB and CIE Lab orthogonal gradients inside the edge strips.
+ * linear-light RGB and luma orthogonal gradients inside the edge strips.
  */
 export type EdgeImageBuffer = Float32Array | Uint8ClampedArray;
 
@@ -19,7 +19,7 @@ const lumaToRgbaMap = new WeakMap<Float32Array, Uint8ClampedArray>();
 
 /**
  * Associates a photo's grayscale luma view with its packed RGBA buffer so
- * callers passing `photo.luma` automatically benefit from max-channel RGB/Lab
+ * callers passing `photo.luma` automatically benefit from linear-light RGB
  * gradient refinement without changing their call signature.
  */
 export function registerRgbaForLuma(luma: Float32Array, rgba: Uint8ClampedArray): void {
@@ -35,37 +35,36 @@ interface WeightedPoint {
 const MID_START = 0.175;
 const MID_END = 0.825;
 
-// Precomputed sRGB [0..255] -> linear light [0..1] lookup table for fast CIE Lab.
-const SRGB_TO_LINEAR = (() => {
+// Precomputed sRGB [0..255] -> linear light [0..255] lookup table so edge
+// gradients peak symmetrically at optical step centers without gamma bias.
+const SRGB_TO_LINEAR_255 = (() => {
   const lut = new Float32Array(256);
   for (let i = 0; i < 256; i++) {
     const s = i / 255;
-    lut[i] = s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+    const lin = s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+    lut[i] = lin * 255;
   }
   return lut;
 })();
-
-function srgbToLinear(v255: number): number {
-  const c = v255 <= 0 ? 0 : v255 >= 255 ? 255 : v255;
-  const i0 = Math.floor(c);
-  const i1 = i0 < 255 ? i0 + 1 : 255;
-  const f = c - i0;
-  return SRGB_TO_LINEAR[i0] + f * (SRGB_TO_LINEAR[i1] - SRGB_TO_LINEAR[i0]);
-}
 
 function labF(t: number): number {
   return t > 0.008856451679035631 ? Math.cbrt(t) : 7.787037037037037 * t + 0.13793103448275862;
 }
 
 /**
- * Converts sRGB [0..255] to CIE Lab scaled to comparable [0..255] perceptual units.
+ * Converts linear-light RGB [0..255] to CIE Lab scaled to ~[0..255] perceptual units.
  */
-function rgbToScaledLab(r: number, g: number, b: number, out: Float32Array, offset: number): void {
-  const rl = srgbToLinear(r);
-  const gl = srgbToLinear(g);
-  const bl = srgbToLinear(b);
+function linearRgbToScaledLab(
+  r255: number,
+  g255: number,
+  b255: number,
+  out: Float32Array,
+  offset: number,
+): void {
+  const rl = r255 * (1 / 255);
+  const gl = g255 * (1 / 255);
+  const bl = b255 * (1 / 255);
 
-  // D65 reference white normalized (Xn = 0.95047, Yn = 1.0, Zn = 1.08883)
   const x = (0.4124564 * rl + 0.3575761 * gl + 0.1804375 * bl) / 0.95047;
   const y = 0.2126729 * rl + 0.7151522 * gl + 0.072175 * bl;
   const z = (0.0193339 * rl + 0.119192 * gl + 0.9503041 * bl) / 1.08883;
@@ -87,7 +86,10 @@ export function extractLuma(
   const n = width * height;
   const luma = new Float32Array(n);
   for (let i = 0, p = 0; i < n; i++, p += 4) {
-    luma[i] = 0.2126 * rgba[p] + 0.7152 * rgba[p + 1] + 0.0722 * rgba[p + 2];
+    luma[i] =
+      0.2126 * SRGB_TO_LINEAR_255[rgba[p]] +
+      0.7152 * SRGB_TO_LINEAR_255[rgba[p + 1]] +
+      0.0722 * SRGB_TO_LINEAR_255[rgba[p + 2]];
   }
   return luma;
 }
@@ -120,7 +122,7 @@ export function sampleBilinear(
   return top + fy * (bot - top);
 }
 
-function sampleBilinearRgb(
+function sampleBilinearLinearRgb(
   rgba: Uint8ClampedArray,
   width: number,
   height: number,
@@ -149,11 +151,21 @@ function sampleBilinearRgb(
   const p01 = (row1 + x0) << 2;
   const p11 = (row1 + x1) << 2;
 
-  out[offset] = w00 * rgba[p00] + w10 * rgba[p10] + w01 * rgba[p01] + w11 * rgba[p11];
+  out[offset] =
+    w00 * SRGB_TO_LINEAR_255[rgba[p00]] +
+    w10 * SRGB_TO_LINEAR_255[rgba[p10]] +
+    w01 * SRGB_TO_LINEAR_255[rgba[p01]] +
+    w11 * SRGB_TO_LINEAR_255[rgba[p11]];
   out[offset + 1] =
-    w00 * rgba[p00 + 1] + w10 * rgba[p10 + 1] + w01 * rgba[p01 + 1] + w11 * rgba[p11 + 1];
+    w00 * SRGB_TO_LINEAR_255[rgba[p00 + 1]] +
+    w10 * SRGB_TO_LINEAR_255[rgba[p10 + 1]] +
+    w01 * SRGB_TO_LINEAR_255[rgba[p01 + 1]] +
+    w11 * SRGB_TO_LINEAR_255[rgba[p11 + 1]];
   out[offset + 2] =
-    w00 * rgba[p00 + 2] + w10 * rgba[p10 + 2] + w01 * rgba[p01 + 2] + w11 * rgba[p11 + 2];
+    w00 * SRGB_TO_LINEAR_255[rgba[p00 + 2]] +
+    w10 * SRGB_TO_LINEAR_255[rgba[p10 + 2]] +
+    w01 * SRGB_TO_LINEAR_255[rgba[p01 + 2]] +
+    w11 * SRGB_TO_LINEAR_255[rgba[p11 + 2]];
 }
 
 function lineFromPoints(p0: Point, p1: Point): Line2D | null {
@@ -345,7 +357,7 @@ function sampleEdgeGradientPeaksLuma(
   const profileLen = 2 * halfSteps + 3;
   const profile = new Float32Array(profileLen);
   const grad = new Float32Array(profileLen);
-  const minGrad = 3.0;
+  const minGrad = 2.0;
   const proxScale = Math.max(2, searchRadius * 0.7);
 
   const stations: LumaStationCandidate[] = [];
@@ -474,9 +486,10 @@ interface ColorPeak {
 }
 
 /**
- * Evaluates max-channel RGB + CIE Lab orthogonal gradients lazily inside the
- * edge strip and applies Lab-vector polarity consensus across stations so
- * dark or colored isoluminant cards snap cleanly even with near-zero luma contrast.
+ * Evaluates linear-light RGB and luma orthogonal gradients inside the edge strip
+ * for unbiased sub-pixel peak localization, while ranking peaks and applying
+ * vector polarity consensus in perceptual CIE Lab so isoluminant cards reject
+ * bright interior stripes cleanly.
  */
 function sampleEdgeGradientPeaksColor(
   rgba: Uint8ClampedArray,
@@ -509,10 +522,8 @@ function sampleEdgeGradientPeaksColor(
   const halfSteps = Math.max(4, Math.ceil(searchRadius / step));
   const profileLen = 2 * halfSteps + 3;
 
-  // 6 channels: R, G, B, L*, a*, b* (all scaled to ~0..255 perceptual units)
+  // 4 linear-light channels: R_lin, G_lin, B_lin, Y_lin (all in [0..255])
   const channels = [
-    new Float32Array(profileLen),
-    new Float32Array(profileLen),
     new Float32Array(profileLen),
     new Float32Array(profileLen),
     new Float32Array(profileLen),
@@ -523,16 +534,16 @@ function sampleEdgeGradientPeaksColor(
     new Float32Array(profileLen),
     new Float32Array(profileLen),
     new Float32Array(profileLen),
-    new Float32Array(profileLen),
-    new Float32Array(profileLen),
   ];
   const energy = new Float32Array(profileLen);
   const domChan = new Uint8Array(profileLen);
 
-  const tapRgb = new Float32Array(9); // 3 tangential taps * 3 channels
-  const labTmp = new Float32Array(3);
+  const tapRgb = new Float32Array(9); // 3 tangential taps * 3 linear RGB channels
+  const labMinus = new Float32Array(3);
+  const labPlus = new Float32Array(3);
 
-  const minGrad = 3.0;
+  const minLinGrad = 1.0;
+  const minLabGrad = 3.0;
   const proxScale = Math.max(2, searchRadius * 0.7);
   const inv2Step = 0.5 / step;
 
@@ -548,28 +559,24 @@ function sampleEdgeGradientPeaksColor(
       const sx = bx + s * nx;
       const sy = by + s * ny;
 
-      sampleBilinearRgb(rgba, width, height, sx - 0.5 * tx, sy - 0.5 * ty, tapRgb, 0);
-      sampleBilinearRgb(rgba, width, height, sx, sy, tapRgb, 3);
-      sampleBilinearRgb(rgba, width, height, sx + 0.5 * tx, sy + 0.5 * ty, tapRgb, 6);
+      sampleBilinearLinearRgb(rgba, width, height, sx - 0.5 * tx, sy - 0.5 * ty, tapRgb, 0);
+      sampleBilinearLinearRgb(rgba, width, height, sx, sy, tapRgb, 3);
+      sampleBilinearLinearRgb(rgba, width, height, sx + 0.5 * tx, sy + 0.5 * ty, tapRgb, 6);
 
       const r = (tapRgb[0] + 2 * tapRgb[3] + tapRgb[6]) * 0.25;
       const g = (tapRgb[1] + 2 * tapRgb[4] + tapRgb[7]) * 0.25;
       const b = (tapRgb[2] + 2 * tapRgb[5] + tapRgb[8]) * 0.25;
 
-      rgbToScaledLab(r, g, b, labTmp, 0);
-
       channels[0][k] = r;
       channels[1][k] = g;
       channels[2][k] = b;
-      channels[3][k] = labTmp[0];
-      channels[4][k] = labTmp[1];
-      channels[5][k] = labTmp[2];
+      channels[3][k] = 0.2126 * r + 0.7152 * g + 0.0722 * b;
     }
 
     for (let k = 1; k < profileLen - 1; k++) {
       let maxAbs = 0;
       let bestC = 0;
-      for (let c = 0; c < 6; c++) {
+      for (let c = 0; c < 4; c++) {
         const gVal = (channels[c][k + 1] - channels[c][k - 1]) * inv2Step;
         grads[c][k] = gVal;
         const absG = Math.abs(gVal);
@@ -578,19 +585,42 @@ function sampleEdgeGradientPeaksColor(
           bestC = c;
         }
       }
-      energy[k] = maxAbs;
-      domChan[k] = bestC;
+      // Prefer full-resolution linear luma when luma contrast is strong to avoid
+      // 4:2:0 JPEG chroma subsampling siting offsets while keeping isoluminant support.
+      const absY = Math.abs(grads[3][k]);
+      energy[k] = absY >= maxAbs * 0.65 ? absY : maxAbs;
+      domChan[k] = absY >= maxAbs * 0.65 ? 3 : bestC;
     }
 
-    // Collect up to top-3 proximity-weighted local maxima along the normal profile.
+    // Collect up to top-3 proximity-weighted local maxima of linear-light gradient energy.
     const peaks: ColorPeak[] = [];
     for (let k = 2; k < profileLen - 2; k++) {
-      const mag = energy[k];
-      if (mag <= minGrad || mag < energy[k - 1] || mag < energy[k + 1]) continue;
+      const linMag = energy[k];
+      if (linMag <= minLinGrad || linMag < energy[k - 1] || linMag < energy[k + 1]) continue;
+
+      linearRgbToScaledLab(
+        channels[0][k - 1],
+        channels[1][k - 1],
+        channels[2][k - 1],
+        labMinus,
+        0,
+      );
+      linearRgbToScaledLab(
+        channels[0][k + 1],
+        channels[1][k + 1],
+        channels[2][k + 1],
+        labPlus,
+        0,
+      );
+      const dL = (labPlus[0] - labMinus[0]) * inv2Step;
+      const dA = (labPlus[1] - labMinus[1]) * inv2Step;
+      const dB = (labPlus[2] - labMinus[2]) * inv2Step;
+      const labMag = Math.max(Math.abs(dL), Math.abs(dA), Math.abs(dB));
+      if (labMag <= minLabGrad) continue;
 
       const s = (k - halfSteps - 1) * step;
       const prox = 1 / (1 + (s / proxScale) * (s / proxScale));
-      const score = mag * prox;
+      const score = labMag * prox;
 
       const c = domChan[k];
       const gArr = grads[c];
@@ -603,21 +633,11 @@ function sampleEdgeGradientPeaksColor(
         Math.abs(denom) > 1e-6 ? Math.max(-0.5, Math.min(0.5, (0.5 * (gm - gp)) / denom)) : 0;
       const sStar = (k + sub - halfSteps - 1) * step;
 
-      let dL = grads[3][k];
-      let dA = grads[4][k];
-      let dB = grads[5][k];
-      let dNorm = Math.hypot(dL, dA, dB);
-      if (dNorm < 1e-6) {
-        dL = grads[0][k];
-        dA = grads[1][k];
-        dB = grads[2][k];
-        dNorm = Math.hypot(dL, dA, dB) || 1;
-      }
-
+      const dNorm = Math.hypot(dL, dA, dB) || 1;
       peaks.push({
         x: bx + sStar * nx,
         y: by + sStar * ny,
-        mag,
+        mag: labMag,
         score,
         dL: dL / dNorm,
         dA: dA / dNorm,
@@ -634,8 +654,8 @@ function sampleEdgeGradientPeaksColor(
 
   if (stationPeaks.length < 6) return [];
 
-  // Find dominant Lab transition direction across stations (vector generalization
-  // of signed border polarity consensus: reduces identically to +/- on grayscale).
+  // Find dominant CIE Lab transition direction across stations (vector
+  // generalization of signed border polarity consensus).
   const alignCosThresh = 0.5;
   const seedStride = Math.max(1, Math.floor(stationPeaks.length / 16));
   let bestCount = 0;
