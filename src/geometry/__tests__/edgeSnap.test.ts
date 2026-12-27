@@ -235,4 +235,61 @@ describe('edgeSnap (magnetic corner/edge snap & auto-edge)', () => {
     const maxX = Math.max(edgeA!.a.x, edgeA!.b.x);
     expect(Math.abs(maxX - objA.x1)).toBeLessThan(3.0);
   });
+
+  it('scales working resolution up to 1024 px while preserving rounded-corner virtual intersections on high-res photos', () => {
+    const w = 1600;
+    const h = 1200;
+    const rgba = new Uint8ClampedArray(w * h * 4);
+    for (let i = 0; i < w * h; i++) {
+      rgba[i * 4] = 202;
+      rgba[i * 4 + 1] = 194;
+      rgba[i * 4 + 2] = 184;
+      rgba[i * 4 + 3] = 255;
+    }
+
+    const rect = { x0: 420, y0: 300, x1: 1120, y1: 760 };
+    const radius = 36;
+    const cx = 0.5 * (rect.x0 + rect.x1);
+    const cy = 0.5 * (rect.y0 + rect.y1);
+    const hx = 0.5 * (rect.x1 - rect.x0) - radius;
+    const hy = 0.5 * (rect.y1 - rect.y0) - radius;
+
+    for (let y = rect.y0 - 2; y <= rect.y1 + 2; y++) {
+      for (let x = rect.x0 - 2; x <= rect.x1 + 2; x++) {
+        const qx = Math.abs(x - cx) - hx;
+        const qy = Math.abs(y - cy) - hy;
+        const sdf =
+          Math.hypot(Math.max(qx, 0), Math.max(qy, 0)) + Math.min(Math.max(qx, qy), 0) - radius;
+        const cov = Math.max(0, Math.min(1, 0.5 - sdf));
+        if (cov > 0) {
+          const p = (y * w + x) * 4;
+          rgba[p] = Math.round(202 * (1 - cov) + 32 * cov);
+          rgba[p + 1] = Math.round(194 * (1 - cov) + 36 * cov);
+          rgba[p + 2] = Math.round(184 * (1 - cov) + 44 * cov);
+        }
+      }
+    }
+
+    const index = buildEdgeSnapIndex({ rgba, width: w, height: h });
+    expect(index.workW).toBe(1024);
+    expect(index.workH).toBe(768);
+
+    const virtualCorners = [
+      { x: rect.x0, y: rect.y0 },
+      { x: rect.x1, y: rect.y0 },
+      { x: rect.x1, y: rect.y1 },
+      { x: rect.x0, y: rect.y1 },
+    ];
+    for (const vc of virtualCorners) {
+      const snapped = snapImagePoint(index, { x: vc.x + 6, y: vc.y + 5 }, 24);
+      expect(snapped.snapped).toBe(true);
+      expect(snapped.kind).toBe('corner');
+      expect(Math.hypot(snapped.point.x - vc.x, snapped.point.y - vc.y)).toBeLessThan(2.5);
+    }
+
+    const bottomEdge = findNearestAutoEdge(index, { x: cx, y: rect.y1 + 5 }, 30);
+    expect(bottomEdge).not.toBeNull();
+    expect(bottomEdge!.lengthPx).toBeGreaterThan(694);
+    expect(bottomEdge!.lengthPx).toBeLessThan(706);
+  });
 });
