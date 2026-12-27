@@ -192,8 +192,10 @@ describe('loupeSnap', () => {
   describe('Points-only visibility and loupe target offset', () => {
     it('shows the Snap toggle only in Measure -> Points mode', () => {
       expect(shouldShowSnapToggle('measure', 'points')).toBe(true);
+      expect(shouldShowSnapToggle('measure', 'height')).toBe(true);
       expect(shouldShowSnapToggle('measure', 'edges')).toBe(false);
       expect(shouldShowSnapToggle('card', 'points')).toBe(false);
+      expect(shouldShowSnapToggle('card', 'height')).toBe(false);
       expect(shouldShowSnapToggle('card', 'edges')).toBe(false);
     });
 

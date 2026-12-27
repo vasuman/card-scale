@@ -19,10 +19,13 @@ export type HomographyMatrix = readonly [
 
 export type Unit = 'cm' | 'mm' | 'in';
 
+export type MeasurementKind = 'planar' | 'height';
+
 export interface Measurement {
   id: string;
   a: Point;
   b: Point;
+  kind?: MeasurementKind;
 }
 
 export interface CardCalibration {

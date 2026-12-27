@@ -6,6 +6,7 @@ interface MeasurementDrawerProps {
   distancesMm: Map<string, number | null>;
   selectedId: string | null;
   unit: Unit;
+  emptyHint?: string;
   onSelect: (id: string) => void;
   onDelete: (id: string) => void;
   onClearAll: () => void;
@@ -17,6 +18,7 @@ export function MeasurementDrawer({
   distancesMm,
   selectedId,
   unit,
+  emptyHint = 'Tap two points to measure',
   onSelect,
   onDelete,
   onClearAll,
@@ -29,7 +31,7 @@ export function MeasurementDrawer({
 
   const summaryText =
     measurements.length === 0
-      ? 'Tap two points to measure'
+      ? emptyHint
       : activeDist !== null
         ? `${formatDistance(activeDist, unit)} · ${measurements.length} ${
             measurements.length === 1 ? 'measurement' : 'measurements'
@@ -94,6 +96,9 @@ export function MeasurementDrawer({
                     onClick={() => onSelect(m.id)}
                   >
                     <span className="measurement-index">#{idx + 1}</span>
+                    {m.kind === 'height' ? (
+                      <span className="measurement-kind-badge">Height</span>
+                    ) : null}
                     <span className="measurement-value">
                       {dist !== null ? formatDistance(dist, unit) : '—'}
                     </span>
